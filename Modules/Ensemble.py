@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import print_function, annotations
 import sys, os
+import hashlib
 import warnings
 import numpy as np
 import time
@@ -140,6 +141,23 @@ class NumpyEncoder(json.JSONEncoder):
             return obj.tolist()
         return json.JSONEncoder.default(self, obj)
 
+def _fingerprint(*arrays):
+    """Detect in-place edits without retaining a copy of the arrays."""
+    digest = hashlib.sha256()
+    for value in arrays:
+        a = np.asarray(value)
+        digest.update(repr((a.dtype.str, a.shape, a.strides)).encode())
+        digest.update(a.ravel(order="K").view(np.uint8))
+    return digest.digest()
+
+
+def _spectrum_key(dyn, frequencies):
+    structure = dyn.structure
+    return _fingerprint(structure.unit_cell, structure.coords,
+                        structure.get_masses_array(), dyn.q_tot, frequencies,
+                        *dyn.dynmats)
+
+
 class Ensemble:
     __debug_index__ = 0
 
@@ -209,6 +227,7 @@ class Ensemble:
         self.ignore_small_w = False
 
         # The original dynamical matrix used to generate the ensemble
+        self._reference_quadratic = None
         self.dyn_0 = dyn0.Copy()
         self.T0 = T0
 
@@ -326,10 +345,35 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
             self.w_0, self.pols_0, self.w_q_0, self.pols_q_0 = value.DiagonalizeSupercell(return_qmodes=True)
             self.current_dyn = value.Copy()
             self.current_w = self.w_0.copy()
-            self.current_pols = self.pols_0.copy()
+            self.current_pols = self.pols_0.copy(order="F")
             self.w_q_current = self.w_q_0.copy()
             self.pols_q_current = self.pols_q_0.copy()
+            self._original_spectrum = _spectrum_key(value, self.w_0)
+            self._current_spectrum = self._original_spectrum
 
+    def _frequencies_for_output(self, dyn, original=False):
+        """Use the matching eigenvalues only if both inputs and output are intact."""
+        key = self._original_spectrum if original else self._current_spectrum
+        w = self.w_0 if original else self.current_w
+        if key == _spectrum_key(dyn, w):
+            return w
+        return dyn.DiagonalizeSupercell()[0]
+
+    def _reference_uYu(self, scale):
+        # The reference population is usually fixed across many trial steps.
+        # Public arrays may be edited in place, including after a split/merge.
+        masses = self.dyn_0.structure.get_masses_array()
+        key = _fingerprint(self.T0, scale, masses, self.w_q_0, self.pols_q_0,
+                           self.u_disps_original_qspace)
+        cache = self._reference_quadratic
+        if cache is None or cache[0] != key:
+            y = julia.Main.get_upsilon_fourier(
+                self.w_q_0, self.pols_q_0, masses, np.float64(self.T0))
+            values = julia.Main.quadratic_form_fourier(
+                y, self.u_disps_original_qspace, scale)
+            # Keep only one scalar per configuration, owned by NumPy.
+            self._reference_quadratic = (key, np.array(values, copy=True))
+        return self._reference_quadratic[1]
 
     def convert_units(self, new_units):
         """
@@ -463,7 +507,7 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
 
         # Get the original u_disps
         self.u_disps_original = np.reshape(
-                self.xats - np.tile(self.supercell_structure.coords, (self.N, 1,1)),
+                self.xats - self.supercell_structure.coords,
                 (self.N, 3 * nat_sc),
                 order = "C"
             )
@@ -1276,7 +1320,7 @@ Error, the following stress files are missing from the ensemble:
         self.supercell_structure = super_struct
         self.itau = itau + 1
 
-        self.u_disps[:,:] = np.reshape(self.xats - np.tile(self.supercell_structure.coords, (self.N, 1,1)), (self.N, 3 * Nat_sc), order = "C")
+        self.u_disps[:,:] = np.reshape(self.xats - self.supercell_structure.coords, (self.N, 3 * Nat_sc), order = "C")
         self.u_disps_original = self.u_disps.copy()
 
         #self.sscha_energies[:], self.sscha_forces[:,:,:] = self.dyn_0.get_energy_forces(None, displacement = self.u_disps)
@@ -1657,12 +1701,12 @@ Error, the following stress files are missing from the ensemble:
 
         # Prepare the new displacements
         #super_struct0 = self.dyn_0.structure.generate_supercell(self.supercell)
-        super_struct0 = self.supercell_structure_original.copy()
+        super_struct0 = self.supercell_structure_original
         if changed_struct:
             super_structure = new_dynamical_matrix.structure.generate_supercell(self.supercell)
-            self.supercell_structure = super_structure.copy()
+            self.supercell_structure = super_structure
         else:
-            super_structure = self.supercell_structure.copy()
+            super_structure = self.supercell_structure
 
         Nat_sc = super_structure.N_atoms
 
@@ -1680,7 +1724,6 @@ Error, the following stress files are missing from the ensemble:
 
         # Get the displacements according to Fourier
         u_disp_fourier_new = self.u_disps_qspace
-        u_disp_fourier_old = self.u_disps_original_qspace
 
         if changed_dyn:
             if timer:
@@ -1693,6 +1736,7 @@ Error, the following stress files are missing from the ensemble:
             self.current_pols = pols
             self.w_q_current = wqn
             self.pols_q_current = polsqn
+            self._current_spectrum = _spectrum_key(new_dynamical_matrix, w_new)
         else:
             w_new = self.current_w
             pols = self.current_pols
@@ -1708,25 +1752,10 @@ Error, the following stress files are missing from the ensemble:
             timer.add_timer("Prepare dynq for julia", t2-t1)
 
         # Get the forces [Ry/A] and energies [Ry]
-        self.sscha_forces_qspace = - julia.Main.multiply_matrix_vector_fourier(
-                dynq,
-                u_disp_fourier_new * CC.Units.A_TO_BOHR,
-                )  / CC.Units.BOHR_TO_ANGSTROM
-
-        self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
-                self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
-                u_disp_fourier_new * CC.Units.A_TO_BOHR
-                ) * 0.5
-
-        # Go back to real space and convert in Ry/Angstrom
-        # self.sscha_forces = julia.Main.vector_q2r(
-        #         forces_sscha_q,
-        #         np.array(new_dynamical_matrix.q_tot),
-        #         self.itau,
-        #         r_lat
-        #         ) * CC.Units.A_TO_BOHR
-
-
+        self.sscha_forces_qspace, energies = julia.Main.harmonic_forces_energy_fourier(
+            dynq, u_disp_fourier_new * CC.Units.A_TO_BOHR,
+            np.float64(CC.Units.BOHR_TO_ANGSTROM), np.float64(CC.Units.A_TO_BOHR))
+        self.sscha_energies[:] = energies
         t2 = time.time()
         if timer:
             timer.add_timer("Time to get SSCHA energy and forces", t2-t1)
@@ -1817,12 +1846,6 @@ DETAILS OF ERROR:
             self.current_dyn.structure.get_masses_array(),
             np.float64(self.current_T)
         )
-        Y_qspace_old = julia.Main.get_upsilon_fourier(
-            self.w_q_0,
-            self.pols_q_0,
-            self.dyn_0.structure.get_masses_array(),
-            np.float64(self.T0)
-        )
         t2 = time.time()
 
         if timer:
@@ -1832,7 +1855,7 @@ DETAILS OF ERROR:
         # Avoid two full complex Y*u arrays and round trips through Python.
         scale = np.float64(CC.Units.A_TO_BOHR)
         uYu_new = julia.Main.quadratic_form_fourier(Y_qspace_new, u_disp_fourier_new, scale)
-        uYu_old = julia.Main.quadratic_form_fourier(Y_qspace_old, u_disp_fourier_old, scale)
+        uYu_old = self._reference_uYu(scale)
         t3 = time.time()
         if timer:
             timer.add_timer("get uYu", t3-t2)
@@ -1901,31 +1924,24 @@ DETAILS OF ERROR:
         # Prepare the new displacements
         super_struct0 = self.dyn_0.structure.generate_supercell(self.supercell)
         super_structure = new_dynamical_matrix.structure.generate_supercell(self.supercell)
-        old_disps = np.zeros(np.shape(self.u_disps), dtype = np.double)
         Nat_sc = super_structure.N_atoms
 
-        self.u_disps[:,:] = self.xats.reshape((self.N, 3*Nat_sc)) - np.tile(super_structure.coords.ravel(), (self.N,1))
-        old_disps[:,:] = self.xats.reshape((self.N, 3*Nat_sc)) - np.tile(super_struct0.coords.ravel(), (self.N,1))
-
-
+        positions = self.xats.reshape(self.N, 3 * Nat_sc)
+        np.subtract(positions, super_structure.coords.ravel(), out=self.u_disps)
+        old_disps = positions - super_struct0.coords.ravel()
 
         if changed_dyn:
             if timer:
                 w_new, pols, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, return_qmodes=True)
             else:
                 w_new, pols, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)#new_super_dyn.DyagDinQ(0)
-            self.current_w = w_new.copy()
-            self.current_pols = pols.copy()
-            self.w_q_current = wqn.copy()
-            self.pols_q_current = polsqn.copy()
+            self.current_w = w_new
+            self.current_pols = pols
+            self.w_q_current = wqn
+            self.pols_q_current = polsqn
+            self._current_spectrum = _spectrum_key(new_dynamical_matrix, w_new)
         else:
-            w_new = self.current_w.copy()
-            pols  = self.current_pols.copy()
-            wqn = self.w_q_current.copy()
-            polsqn = self.pols_q_current.copy()
-            #w_new, pols = new_dynamical_matrix.DiagonalizeSupercell()#new_super_dyn.DyagDinQ(0)
-            #self.current_w = w_new.copy()
-            #self.current_pols = pols.copy()
+            w_new, pols = self.current_w, self.current_pols
         # Update sscha energies and forces
         if timer:
             self.sscha_energies[:], self.sscha_forces[:,:,:] = timer.execute_timed_function(new_dynamical_matrix.get_energy_forces,
@@ -1938,8 +1954,7 @@ DETAILS OF ERROR:
         # Get the frequencies of the original dynamical matrix
         #super_dyn = self.dyn_0.GenerateSupercellDyn(self.supercell)
 
-        w_original = self.w_0.copy()
-        pols_original = self.pols_0.copy()
+        w_original, pols_original = self.w_0, self.pols_0
 
         # Exclude translations
         if not self.ignore_small_w:

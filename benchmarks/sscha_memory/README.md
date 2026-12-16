@@ -1,4 +1,42 @@
-# 大超胞优化与复测
+# 第二阶段 · 复用频率和参考构型统计量
+
+与 [CellConstructor 9f41d0f](https://github.com/wftao1995/CellConstructor/commit/9f41d0fbe724e85b55487ddb73b6227df93f36f1) 配套使用。第一阶段对照版本为 python-sscha be7dcd0f 和 CellConstructor 63b80f0。安装命令见下文，两个仓库均使用 perf/large-supercells 分支。
+
+- 保留极化向量的 Fortran 排列，取消虚频检查和谐波自由能计算中的稠密副本。平移判据的累加项非负，达到原阈值即可结束该模式的检查。出现虚频时仍按原顺序匹配模式。
+- 打印频率前核对晶胞、坐标、质量、q 网格、动力学矩阵和频率的指纹。数据不匹配时重新对角化。力计算将质量因子乘到位移和输出力上，省去质量加权的稠密矩阵。
+- 每个 ensemble 仅保留一组参考二次型，每个构型一个标量。每次检查参考温度、单位比例、质量、q 空间频率、极化和位移的 SHA-256 指纹，以识别原地修改。检查本身要扫描这些输入。Julia 在一次调用内计算傅里叶力和能量。
+- 仍需存储原始和当前的完整极化矩阵。初始配对和大超胞密集矩阵仍可能限制规模。
+
+## 本机单线程对照
+
+| 1024 原子合成数据，耗时中位数 | 第一阶段 | 第二阶段 |
+|---|---:|---:|
+| 无虚频时的检查 | 132.564 ms | 0.155 ms |
+| 谐波自由能 | 86.655 ms | 3.323 ms |
+| 实空间能量与力，8 个位移 | 27.021 ms | 14.419 ms |
+| 打印信息，输出重定向 | 159.201 ms | 1.967 ms |
+| 固定矩阵更新权重，64 个构型 | 89.665 ms | 8.601 ms |
+| 进程峰值 RSS | 1105 MiB | 1012 MiB |
+
+phase2.py 使用固定种子的正定合成矩阵和随机位移，仅用于测量各段代码。检查、自由能、实空间力各测 5 次，打印测 2 次，更新权重预热一次后测 10 次。输出列依次为操作名、中位数毫秒、截至该步骤的进程峰值 MiB。快照各字段最大绝对差低于 3e-16。单进程峰值受 GC 和分配器影响。
+
+使用 bench.py 的 432 原子 AuAg 算例交替改变矩阵，权重更新中位数从 31.01 降至 27.07 ms，梯度从 2.67 降至 2.13 ms，峰值从 948 降至 892 MiB。首组末快照各字段最大绝对差低于 1e-16。128 原子固定矩阵连续运行 2500 步，预热回收后 RSS 为 741 MiB，第 500 步到最后一步约 957 MiB，结束回收后 742 MiB。没有测试完整生产弛豫、MPI 或 Hessian。
+
+2000 原子合成算例另测了第二阶段，64 个构型固定矩阵更新权重为 16.77 ms，进程峰值 1460 MiB。未计入外部求力和完整优化流程。
+
+从 benchmarks/sscha_memory 目录分别在两个环境中运行同一脚本，将输出分目录保存。以下以第二阶段为例。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 JULIA_NUM_THREADS=1
+mkdir -p raw/stage2
+cd raw/stage2
+python ../../phase2.py synthetic
+SIDE=10 python ../../phase2.py atoms2000
+CHANGE=1 SIDE=6 BLOCKS=3 BLOCK=4 python ../../bench.py large
+LONG=1 BLOCK=250 python ../../bench.py sustained
+```
+
+## 第一阶段 · 大超胞优化与复测
 
 本分支减少 Fourier 权重更新中的数组复制，并用 Julia 按行计算二次型。配套的 [CellConstructor 提交](https://github.com/wftao1995/CellConstructor/commit/63b80f0f8f3db3c43b7d53166a43331aebeacce6) 复用原子映射，缓存最多四套有序 q 网格的配对标记，按 q 点生成相位并原地重排极化向量。晶胞或 q 网格变化时重新匹配。稠密极化矩阵仍需 O(N²) 空间，首次配对仍需 O(nq²) 时间。
 

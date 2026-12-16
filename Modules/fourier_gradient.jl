@@ -677,3 +677,20 @@ function quadratic_form_fourier(
     end
     return result
 end
+
+# Keep force contraction and energy reduction on the same side of the
+# Python/Julia boundary. u_bohr is read-only and forces are returned in Ry/Å.
+function harmonic_forces_energy_fourier(
+    dyn::Array{Complex{T},3}, u_bohr::Array{Complex{T},3},
+    bohr_to_angstrom::T, angstrom_to_bohr::T
+) where {T <: AbstractFloat}
+    forces = multiply_matrix_vector_fourier(dyn, u_bohr)
+    energies = zeros(T, size(u_bohr, 1))
+    for q in axes(forces, 3), k in axes(forces, 2), i in axes(forces, 1)
+        force = -forces[i,k,q] / bohr_to_angstrom
+        forces[i,k,q] = force
+        energies[i] += real(conj(force / angstrom_to_bohr) * u_bohr[i,k,q])
+    end
+    energies .*= -T(0.5)
+    return forces, energies
+end

@@ -969,12 +969,8 @@ Error, exceeded the maximum number of step with an imaginary frequency ({}).
         print (" supercell size = ", " ".join([str(x) for x in self.ensemble.supercell]))
 
         # Get the current frequencies
-        w, pols = self.dyn.DiagonalizeSupercell()#self.dyn.GenerateSupercellDyn(self.ensemble.supercell).DyagDinQ(0)
-        w *= __RyToCm__
-
-        # Get the starting frequencies
-        w0, p0 = self.ensemble.dyn_0.DiagonalizeSupercell()
-        w0 *= __RyToCm__
+        w = self.ensemble._frequencies_for_output(self.dyn) * __RyToCm__
+        w0 = self.ensemble._frequencies_for_output(self.ensemble.dyn_0, original=True) * __RyToCm__
 
         print ()
         print (" Current dyn frequencies [cm-1] = ", "\t".join(["%.2f" % x for x in w]))
@@ -1506,7 +1502,7 @@ WARNING, the preconditioning is activated together with a root representation.
             #super_dyn = self.dyn.GenerateSupercellDyn(self.ensemble.supercell)
             super_struct = self.dyn.structure.generate_supercell(self.dyn.GetSupercell())
             w = self.ensemble.current_w.copy()
-            pols = self.ensemble.current_pols.copy()
+            pols = self.ensemble.current_pols
 
             #w, pols = super_dyn.DyagDinQ(0)
             trans = super_struct.get_asr_modes(pols)
@@ -1531,36 +1527,20 @@ WARNING, the preconditioning is activated together with a root representation.
         if not self.minim_dyn:
             return False
 
-        # Get the frequencies
-        #superdyn = self.dyn.GenerateSupercellDyn(self.ensemble.supercell)
-        w = self.ensemble.current_w.copy()
-        pols = self.ensemble.current_pols.copy()
-        #w, pols = self.dyn.DiagonalizeSupercell()#.DyagDinQ(0)
-        ss = self.ensemble.supercell_structure.copy()
-        #ss = self.dyn.structure.generate_supercell(self.dyn.GetSupercell())
-
-        # Get translations
+        w = self.ensemble.current_w
+        pols = self.ensemble.current_pols
+        ss = self.ensemble.supercell_structure
         if not self.ensemble.ignore_small_w:
-            trans_mask = ~ss.get_asr_modes(pols)
-            # trans_mask = ~CC.Methods.get_translations(pols, ss.get_masses_array())
+            keep = ~ss.get_asr_modes(pols)
         else:
-            trans_mask = np.abs(w) > CC.Phonons.__EPSILON_W__
+            keep = np.abs(w) > CC.Phonons.__EPSILON_W__
 
-        current_n_trans = np.sum((~trans_mask).astype(int))
-
-        # Remove translations
-        w = w[trans_mask]
-        pols = pols[:, trans_mask]
-
-        # Frequencies are ordered, check if the first one is negative.
-        if w[0] < 0:
+        current_n_trans = np.count_nonzero(~keep)
+        w = w[keep]
+        if w.size and w[0] < 0:
             print ("Total frequencies (excluding translations):")
-            #superdyn0 = self.ensemble.dyn_0.GenerateSupercellDyn(self.ensemble.supercell)
-            wold = self.ensemble.w_0.copy()
-            pold = self.ensemble.pols_0.copy()
-            #wold, pold = self.ensemble.dyn_0.DiagonalizeSupercell()# superdyn0.DyagDinQ(0)
-
-            #ss0 = self.ensemble.dyn_0.structure.generate_supercell(self.dyn.GetSupercell())
+            wold = self.ensemble.w_0
+            pold = self.ensemble.pols_0
 
             if not self.ensemble.ignore_small_w:
                 trans_mask = ~ss.get_asr_modes(pold)
@@ -1586,16 +1566,18 @@ You can try to fix this error setting the {} variable of {} class to True.
 
 
             wold = wold[trans_mask] * __RyToCm__
-            pold = pold[:, trans_mask]
-            total_mask = list(range(len(w)))
+            # Preserve greedy matching order. Gather only scalar overlaps,
+            # never the entire remaining eigenbasis at every iteration.
+            old_indices = np.flatnonzero(trans_mask)
+            available = np.ones(len(wold), dtype=bool)
             ws = np.zeros(len(w))
-            for i in range(len(w)):
-                # Look for the fequency association
-                scalar = np.abs(np.einsum("a, ab", np.conj(pols[:, i]), pold[:, total_mask]))
-                index = total_mask[np.argmax(scalar)]
+            for i, col in enumerate(np.flatnonzero(keep)):
+                overlaps = np.abs(np.einsum("a,ab->b", np.conj(pols[:, col]), pold))
+                scores = overlaps[old_indices]
+                scores[~available] = -np.inf
+                index = np.argmax(scores)
                 ws[index] = w[i] * __RyToCm__
-                total_mask.pop(np.argmax(scalar))
-
+                available[index] = False
 
             print("\n".join(["%d) %.4f  | %.4f cm-1" % (i, x, wold[i]) for i, x in enumerate(ws)]))
             print()
@@ -2093,8 +2075,7 @@ def GetStructPrecond(current_dyn, ignore_small_w = False, w_pols = None):
 
     # Dyagonalize the current dynamical matrix
     if w_pols:
-        w = w_pols[0].copy()
-        pols = w_pols[1].copy()
+        w, pols = w_pols
     else:
         w, pols = current_dyn.DyagDinQ(0)
 
