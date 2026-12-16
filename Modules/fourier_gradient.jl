@@ -654,3 +654,26 @@ function multiply_vector_vector_fourier(
 end
 
 
+
+# One row of Y*u at a time, preserving the reduction order and the two
+# unit conversions of the separate matrix-vector and dot-product kernels.
+function quadratic_form_fourier(
+    Y::Array{Complex{T},3}, u::Array{Complex{T},3}, scale::T
+) where {T <: AbstractFloat}
+    n, modes, nq = size(u)
+    size(Y) == (modes, modes, nq) || throw(DimensionMismatch("Y and u"))
+    result = zeros(T, n)
+    row = Vector{Complex{T}}(undef, n)
+    @inbounds for q in 1:nq, k in 1:modes
+        fill!(row, zero(Complex{T}))
+        for h in 1:modes
+            for i in 1:n
+                row[i] += Y[k,h,q] * u[i,h,q]
+            end
+        end
+        for i in 1:n
+            result[i] += real(conj(u[i,k,q] * scale) * (row[i] * scale))
+        end
+    end
+    return result
+end

@@ -1620,12 +1620,12 @@ Error, the following stress files are missing from the ensemble:
         Update the displacement vector in fourier space
         using the new structure.
         """
-        self.u_disps_qspace[:,:,:] = self.u_disps_original_qspace.copy()
+        self.u_disps_qspace[:,:,:] = self.u_disps_original_qspace
         delta = self.dyn_0.structure.coords - new_structure.coords
 
         # The update only shift the Gamma value of the displacements
         nq = self.q_grid.shape[0]
-        self.u_disps_qspace[:,:,0] += np.tile(delta.ravel(), (self.N, 1)) * np.sqrt(nq)
+        self.u_disps_qspace[:,:,0] += delta.ravel() * np.sqrt(nq)
 
 
     def update_weights_fourier(self, new_dynamical_matrix, newT, timer=None):
@@ -1687,21 +1687,16 @@ Error, the following stress files are missing from the ensemble:
                 w_new, pols, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, return_qmodes=True)
             else:
                 w_new, pols, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)#new_super_dyn.DyagDinQ(0)
-            self.current_w = w_new.copy()
-            self.current_pols = pols.copy()
-            self.w_q_current = wqn.copy()
-            self.pols_q_current = polsqn.copy()
+            # DiagonalizeSupercell returns fresh arrays. These buffers are
+            # only read below; a second full supercell eigenbasis is expensive.
+            self.current_w = w_new
+            self.current_pols = pols
+            self.w_q_current = wqn
+            self.pols_q_current = polsqn
         else:
-            w_new = self.current_w.copy()
-            pols  = self.current_pols.copy()
-            wqn = self.w_q_current.copy()
-            polsqn = self.pols_q_current.copy()
-            #w_new, pols = new_dynamical_matrix.DiagonalizeSupercell()#new_super_dyn.DyagDinQ(0)
-            #self.current_w = w_new.copy()
-            #self.current_pols = pols.copy()
+            w_new = self.current_w
+            pols = self.current_pols
 
-
-        # Get the dynq matrix in the correct format for the julia call
         t1 = time.time()
         nat = self.current_dyn.structure.N_atoms
         nq = len(self.current_dyn.q_tot)
@@ -1738,8 +1733,8 @@ Error, the following stress files are missing from the ensemble:
         # Get the frequencies of the original dynamical matrix
         #super_dyn = self.dyn_0.GenerateSupercellDyn(self.supercell)
 
-        w_original = self.w_0.copy()
-        pols_original = self.pols_0.copy()
+        w_original = self.w_0
+        pols_original = self.pols_0
 
         # Exclude translations
         if not self.ignore_small_w:
@@ -1834,19 +1829,10 @@ DETAILS OF ERROR:
             timer.add_timer("get upsilon fourier", t2-t1)
 
         # Get the <u | Y | u> in Fourier space
-        v_new  = julia.Main.multiply_matrix_vector_fourier(
-            Y_qspace_new,
-            u_disp_fourier_new)
-        v_old  = julia.Main.multiply_matrix_vector_fourier(
-            Y_qspace_old,
-            u_disp_fourier_old)
-
-        uYu_new = julia.Main.multiply_vector_vector_fourier(
-            u_disp_fourier_new * CC.Units.A_TO_BOHR,
-            v_new * CC.Units.A_TO_BOHR)
-        uYu_old = julia.Main.multiply_vector_vector_fourier(
-            u_disp_fourier_old * CC.Units.A_TO_BOHR,
-            v_old * CC.Units.A_TO_BOHR)
+        # Avoid two full complex Y*u arrays and round trips through Python.
+        scale = np.float64(CC.Units.A_TO_BOHR)
+        uYu_new = julia.Main.quadratic_form_fourier(Y_qspace_new, u_disp_fourier_new, scale)
+        uYu_old = julia.Main.quadratic_form_fourier(Y_qspace_old, u_disp_fourier_old, scale)
         t3 = time.time()
         if timer:
             timer.add_timer("get uYu", t3-t2)
@@ -2526,31 +2512,6 @@ Error while loading the julia module.
         #        w_pols = (self.current_w, self.current_pols))
 
         t4 = time.time()
-
-        phi_grad = np.zeros((nq, 3*nat, 3*nat), dtype = np.complex128)
-        phi_grad2 = np.zeros((nq, 3*nat, 3*nat), dtype = np.float64)
-
-        # if self.itau is not None:
-        #     super_struct = self.supercell_structure
-        #     itau = self.itau
-        # else:
-        #     # Create the lattices
-        #     if timer is not None:
-        #         super_struct, itau = timer.execute_timed_function(self.current_dyn.structure.generate_supercell, self.supercell, get_itau=True)
-        #     else:
-        #         super_struct, itau = self.current_dyn.structure.generate_supercell(self.supercell, get_itau=True)
-        #     #itau = super_struct.get_itau(self.current_dyn.structure)
-        #     itau += 1 # Py -> Fortran
-
-        #     self.supercell_structure = super_struct
-        #     self.itau = itau
-
-        # for i in range(nat_sc):
-        #     r_lat[i,:] = super_struct.coords[i, :] - \
-        #         self.current_dyn.structure.coords[itau[i] - 1, :]
-        # r_lat *= CC.Units.A_TO_BOHR
-
-        # q_tot = np.array(self.current_dyn.q_tot) / CC.Units.A_TO_BOHR
 
         t5 = time.time()
 

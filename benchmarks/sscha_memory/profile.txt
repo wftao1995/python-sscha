@@ -1,0 +1,20 @@
+   Ordered by: cumulative time
+   List reduced from 154 to 16 due to restriction <16>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+       30    0.000    0.000    1.268    0.042 bench.py:45(run)
+       30    0.015    0.001    1.240    0.041 Ensemble.py:1631(update_weights_fourier)
+       30    0.102    0.003    1.147    0.038 Phonons.py:3870(DiagonalizeSupercell)
+    41760    0.288    0.000    0.757    0.000 Methods.py:197(get_min_dist_into_cell)
+    47580    0.121    0.000    0.260    0.000 _linalg.py:547(inv)
+       30    0.009    0.000    0.238    0.008 Structure.py:1690(get_itau)
+   737310    0.233    0.000    0.233    0.000 {method 'dot' of 'numpy.ndarray' objects}
+     1920    0.069    0.000    0.134    0.000 Phonons.py:409(DyagDinQ)
+     3840    0.031    0.000    0.080    0.000 Methods.py:372(put_into_cell)
+    53580    0.026    0.000    0.053    0.000 _linalg.py:201(_commonType)
+      330    0.001    0.000    0.049    0.000 JuliaExt.py:224(_call)
+     1470    0.048    0.000    0.048    0.000 {method '_jl_callmethod' of 'juliacall.ValueBase' objects}
+    13800    0.007    0.000    0.030    0.000 fromnumeric.py:2342(sum)
+    49500    0.016    0.000    0.029    0.000 _ufunc_config.py:472(__enter__)
+       30    0.004    0.000    0.028    0.001 Ensemble.py:2457(get_fourier_gradient)
+     1920    0.017    0.000    0.026    0.000 _linalg.py:1513(eigh)
