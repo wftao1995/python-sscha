@@ -1,9 +1,6 @@
 """Static SSCHA free-energy curvature in translation sectors."""
 
-import warnings
-
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, solve
 from scipy.spatial import cKDTree
 
 from cellconstructor.Fourier import FourierModes, SupercellFourier
@@ -156,74 +153,6 @@ def _center_vertex(vertex, h, i, j, scale, mean_force, covariance_inverse, trans
     vertex *= scale / 3
 
 
-def _curvature_block(
-    iq,
-    transform,
-    w,
-    widths,
-    z,
-    force,
-    weights,
-    operations,
-    include_v4,
-    batch_size,
-    temperature,
-):
-    """Accumulate the cubic vertex and, if requested, one quartic pair block."""
-    ndof = transform.ndof
-    nmode = transform.nq * ndof
-    h, i, j, scale = _sector_pairs(iq, transform, w, widths, temperature)
-    if not len(i):
-        return np.zeros((ndof, ndof), dtype=complex)
-    covariance_inverse = np.zeros_like(widths)
-    np.divide(1, widths**2, out=covariance_inverse, where=widths > 0)
-    vertex = np.zeros((ndof, len(i)), dtype=complex)
-    quartic = np.zeros((len(i), len(i)), dtype=complex) if include_v4 else None
-    mean_force = np.zeros(nmode, dtype=complex)
-
-    for q_source, action in operations:
-        for start in range(0, len(weights), batch_size):
-            sl = slice(start, start + batch_size)
-            if action is None:
-                zs = z[sl].reshape(-1, nmode)
-                fs = force[sl].reshape(-1, nmode)
-            else:
-                zs = np.einsum("qij,sqj->sqi", action, z[sl][:, q_source]).reshape(
-                    -1, nmode
-                )
-                fs = np.einsum("qij,sqj->sqi", action, force[sl][:, q_source]).reshape(
-                    -1, nmode
-                )
-            rho = weights[sl, None] / len(operations)
-            mean_force += np.sum(rho * fs, axis=0)
-            zi, zj = zs[:, i], zs[:, j]
-            uu = zi * zj
-            uf = zi * fs[:, j] + zj * fs[:, i]
-            vertex -= (rho * fs[:, h]).T @ uu.conj() + (rho * zs[:, h]).T @ uf.conj()
-            if include_v4:
-                quartic -= (rho * (uu * scale)).T @ (uf * scale).conj()
-
-    _center_vertex(vertex, h, i, j, scale, mean_force, covariance_inverse, transform)
-    if include_v4:
-        quartic = (quartic + _adjoint(quartic)) * 0.25
-        quartic.flat[:: len(i) + 1] += 1
-        try:
-            solution = cho_solve(
-                cho_factor(quartic, check_finite=False),
-                _adjoint(vertex),
-                check_finite=False,
-            )
-        except np.linalg.LinAlgError:
-            warnings.warn(
-                f"Quartic response at q index {iq} is not positive definite",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            solution = solve(quartic, _adjoint(vertex), assume_a="her")
-        return -vertex @ solution
-    return -vertex @ _adjoint(vertex)
-
-
 def free_energy_hessian(
     ensemble,
     include_v4=False,
@@ -239,8 +168,8 @@ def free_energy_hessian(
     Crystal translations and vertex index permutations are enforced. When
     use_symmetries is true, also average the vertices over space-group
     operations compatible with the supercell. The input ensemble is read-only.
-    With fourth order disabled, batches of configurations are projected once
-    and shared by workers contracting different external momentum sectors.
+    Batches of configurations are projected once and shared by workers
+    contracting different external momentum sectors.
     """
     if ensemble.units != "default":
         raise ValueError("q-space Hessian requires the ensemble's default units")
@@ -248,8 +177,6 @@ def free_energy_hessian(
         raise ValueError("batch_size must be a positive integer")
     if not isinstance(workers, (int, np.integer)) or workers < 1:
         raise ValueError("workers must be a positive integer")
-    if include_v4 and workers != 1:
-        raise ValueError("Parallel q sectors are available for the cubic bubble only")
     if ensemble.current_dyn.structure.one_dim_axis is not None:
         raise ValueError("q-space Hessians currently require bulk acoustic modes")
     dyn = ensemble.current_dyn
@@ -281,101 +208,13 @@ def free_energy_hessian(
     if not len(requested):
         return np.empty((0, transform.ndof, transform.ndof), dtype=complex)
 
-    if not include_v4:
-        from sscha.StaticHessian import cubic_bubble
+    from sscha.StaticHessian import static_curvature
 
-        correction = cubic_bubble(
-            ensemble, structure, atom_map, transform, requested, weights,
-            use_symmetries, batch_size, workers,
-        )
-        return correction + np.asarray(dyn.dynmats)[requested] if get_full_hessian else correction
-
-    modes = FourierModes(dyn, transform)
-    w = modes.frequencies.ravel() / 2
-    # Measure displacements from the current reference structure. Recompute
-    # residual harmonic forces because Fourier reweighting can leave the
-    # real-space harmonic force buffer at the previous reference.
-    temperature = ensemble.current_T
-    excluded = (
-        np.abs(w) < 3e-9 if ensemble.ignore_small_w else modes.translations.ravel()
+    correction = static_curvature(
+        ensemble, structure, atom_map, transform, requested, weights,
+        use_symmetries, batch_size, workers, include_v4,
     )
-    if np.any(w[~excluded] <= 0):
-        raise ValueError("Nonpositive auxiliary frequencies outside the excluded modes")
-    widths = np.zeros_like(w)
-    widths[~excluded] = ensemble.w_to_a(w[~excluded], temperature)
-    sqrt_mass = modes.sqrt_mass * np.sqrt(2)
-    invvar = np.zeros_like(widths)
-    np.divide(1, widths**2, out=invvar, where=widths > 0)
-    invvar = invvar.reshape(modes.frequencies.shape)
-    z = np.empty((ensemble.N, transform.nq, transform.ndof), dtype=complex)
-    force = np.empty_like(z)
-    matrices = np.asarray(dyn.dynmats) / 2
-    for start in range(0, ensemble.N, batch_size):
-        sl = slice(start, start + batch_size)
-        u = (ensemble.xats[sl] - structure.coords).reshape(
-            -1, transform.nq * transform.ndof
-        )
-        uq = transform.forward(u) * A_TO_BOHR
-        fq = transform.forward(ensemble.forces[sl].reshape(u.shape)) / (2 * A_TO_BOHR)
-        fq += np.einsum("qij,sqj->sqi", matrices, uq)
-        z[sl] = (
-            np.einsum("qij,sqi->sqj", modes.eigenvectors.conj(), uq * sqrt_mass)
-            * invvar
-        )
-        force[sl] = np.einsum("qij,sqi->sqj", modes.eigenvectors.conj(), fq / sqrt_mass)
-
-    operations = [(None, None)]
-    if use_symmetries:
-        operations = []
-        vectors = modes.eigenvectors
-        for destination, action in _symmetry_operators(dyn.structure, transform):
-            permutation = np.argsort(destination)
-            action_mode = _adjoint(vectors[destination]) @ action @ vectors
-            if not np.allclose(
-                action_mode * invvar[:, None, :],
-                invvar[destination, :, None] * action_mode,
-                atol=1e-8,
-                rtol=1e-6,
-            ):
-                raise ValueError(
-                    "Auxiliary matrix must respect the requested symmetries"
-                )
-            operations.append((permutation, action_mode[permutation]))
-    results = {}
-    for iq in requested:
-        representative = min(iq, transform.minus_q[iq])
-        if representative in results:
-            continue
-        result = _curvature_block(
-            representative,
-            transform,
-            w,
-            widths,
-            z,
-            force,
-            weights,
-            operations,
-            include_v4,
-            batch_size,
-            temperature,
-        )
-        vectors = modes.eigenvectors[representative] * sqrt_mass[:, None]
-        result = 2 * (vectors @ result @ _adjoint(vectors))
-        result = (result + _adjoint(result)) * 0.5
-        minus = transform.minus_q[representative]
-        if minus == representative:
-            results[representative] = result.real
-        else:
-            results[representative] = result
-            results[minus] = result.conj()
-    correction = np.array([results[iq] for iq in requested], dtype=complex).reshape(
-        -1, transform.ndof, transform.ndof
-    )
-    return (
-        correction + np.asarray(dyn.dynmats)[requested]
-        if get_full_hessian
-        else correction
-    )
+    return correction + np.asarray(dyn.dynmats)[requested] if get_full_hessian else correction
 
 
 def harmonic_response(dyn, displacements):

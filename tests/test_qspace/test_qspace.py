@@ -186,7 +186,8 @@ def test_qspace_compute_ensemble_batches(previously_computed):
     assert np.isfinite(ens.get_fourier_gradient()[0]).all()
 
 
-def test_streamed_bubble_folds_centered_cell_with_mixed_pairs(monkeypatch):
+@pytest.mark.parametrize("include_v4", [False, True])
+def test_streamed_curvature_folds_centered_cell_with_mixed_pairs(monkeypatch, include_v4):
     from sscha import StaticHessian
 
     dyn = crystal(3)
@@ -222,10 +223,10 @@ def test_streamed_bubble_folds_centered_cell_with_mixed_pairs(monkeypatch):
     # contraction over both members of each antithetic pair.
     with monkeypatch.context() as patch:
         patch.setattr(StaticHessian, "_primitive_grid", lambda d, sc, mapping, grid: (d, grid, None))
-        reference = ens.get_free_energy_hessian_qspace(get_full_hessian=False, batch_size=1)
+        reference = ens.get_free_energy_hessian_qspace(include_v4, get_full_hessian=False, batch_size=1)
     before = [x.copy() for x in (ens.xats, ens.forces, ens.rho)]
     actual = ens.get_free_energy_hessian_qspace(
-        q_indices=[2, 0, 2, 1], get_full_hessian=False, batch_size=5, workers=2,
+        include_v4, q_indices=[2, 0, 2, 1], get_full_hessian=False, batch_size=5, workers=2,
     )
     np.testing.assert_allclose(actual, reference[[2, 0, 2, 1]], atol=1e-13, rtol=1e-10)
     for original, after in zip(before, (ens.xats, ens.forces, ens.rho)):

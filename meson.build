@@ -140,6 +140,7 @@ schamodules_sources = [
   'SCHAModules/get_odd_straight.f90',
   'SCHAModules/get_cmat.f90',
   'SCHAModules/get_v4.f90',
+  'SCHAModules/add_quartic_cross_moment.f90',
   'SCHAModules/get_odd_straight_with_v4.f90',
   'SCHAModules/get_ur_upsilon_matrices.f90',
   # ,'SCHAModules/module_polarization.f90'
@@ -219,6 +220,7 @@ py.install_sources([
   'Modules/Optimizer.py',
   'Modules/Parallel.py',
   'Modules/QSpace.py',
+  'Modules/QuarticHessian.py',
   'Modules/Relax.py',
   'Modules/SchaMinimizer.py',
   'Modules/StaticHessian.py',

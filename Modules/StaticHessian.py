@@ -1,14 +1,17 @@
-"""Streaming cubic bubble on primitive momentum sectors."""
+"""Streaming free-energy Hessian on primitive momentum sectors."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 from cellconstructor.Fourier import FourierModes, SupercellFourier
 from cellconstructor.Units import A_TO_BOHR
+from scipy.linalg import cho_factor, cho_solve, solve
 
 from sscha.QSpace import _adjoint, _center_vertex, _sector_pairs, _symmetry_operators
+from sscha.QuarticHessian import QuarticResponse
 
 
 def _reciprocal_cosets(matrix, count):
@@ -96,25 +99,32 @@ def _sector_actions(transform, requested, operations):
     return actions
 
 
-def _project_batch(ensemble, sl, weights, coords, tolerance, modes, matrices, mass, inverse):
-    """Project the batch; fold only adjacent pairs with opposite u and equal weights."""
+def _project_batch(
+    ensemble, sl, weights, coords, tolerance, modes, matrices, mass, inverse,
+    include_v4,
+):
+    """Project force moments, using even forces for D3 and odd forces for D4."""
     u = ensemble.xats[sl] - coords
     forces = ensemble.forces[sl]
-    pairs = len(u) // 2
-    even = np.arange(pairs) * 2
+    even = np.arange(len(u) // 2) * 2
     paired = even[
         (weights[even] == weights[even + 1])
         & np.all(np.abs(u[even] + u[even + 1]) <= tolerance, axis=(1, 2))
     ]
     unpaired = np.ones(len(u), dtype=bool)
+    odd_forces = None
     if len(paired):
         keep = np.ones(len(u), dtype=bool)
         keep[paired + 1] = False
         unpaired[paired] = False
-        forces = forces.copy()
-        forces[paired] = (forces[paired] + forces[paired + 1]) * 0.5
+        if include_v4:
+            odd_forces = forces.copy()
+            odd_forces[paired] = (forces[paired] - forces[paired + 1]) * 0.5
+            odd_forces = odd_forces[keep]
+        even_forces = forces.copy()
+        even_forces[paired] = (forces[paired] + forces[paired + 1]) * 0.5
         u[paired] = (u[paired] - u[paired + 1]) * 0.5
-        u, forces, unpaired = u[keep], forces[keep], unpaired[keep]
+        u, forces, unpaired = u[keep], even_forces[keep], unpaired[keep]
         weights = weights[keep].copy()
         weights[~unpaired] *= 2
 
@@ -122,12 +132,20 @@ def _project_batch(ensemble, sl, weights, coords, tolerance, modes, matrices, ma
     size = transform.nq * transform.ndof
     uq = transform.forward(u.reshape(-1, size)) * A_TO_BOHR
     fq = transform.forward(forces.reshape(-1, size)) / (2 * A_TO_BOHR)
-    # The harmonic force is odd in u and has already cancelled in paired samples.
-    if np.any(unpaired):
+    # The harmonic force cancels in the even average and survives in the odd one.
+    if odd_forces is not None:
+        harmonic = np.einsum("qij,sqj->sqi", matrices, uq)
+        fq[unpaired] += harmonic[unpaired]
+    elif np.any(unpaired):
         fq[unpaired] += np.einsum("qij,sqj->sqi", matrices, uq[unpaired])
-    z = np.einsum("qij,sqi->sqj", modes.eigenvectors.conj(), uq * mass) * inverse
-    f = np.einsum("qij,sqi->sqj", modes.eigenvectors.conj(), fq / mass)
-    return z, f, weights
+    vectors = modes.eigenvectors.conj()
+    z = np.einsum("qij,sqi->sqj", vectors, uq * mass) * inverse
+    f = np.einsum("qij,sqi->sqj", vectors, fq / mass)
+    quartic_force = f
+    if odd_forces is not None:
+        odd_q = transform.forward(odd_forces.reshape(-1, size)) / (2 * A_TO_BOHR)
+        quartic_force = np.einsum("qij,sqi->sqj", vectors, (odd_q + harmonic) / mass)
+    return z, f, quartic_force, weights
 
 
 def _rotate_batch(z, f, weights, operations):
@@ -161,11 +179,11 @@ def _accumulate_vertex(sector, z, f, rho, batch_size):
         vertex -= (z[h, sl].conj() * rho[sl]) @ zi.T
 
 
-def cubic_bubble(
+def static_curvature(
     ensemble, supercell, atom_map, transform, requested, weights, use_symmetries,
-    batch_size, workers,
+    batch_size, workers, include_v4,
 ):
-    """Stream the ensemble into primitive-sector vertices and contract at the end."""
+    """Stream sample blocks into vertices and solve the selected momentum sectors."""
     input_grid = (ensemble.current_dyn.structure, transform)
     dyn = ensemble.current_dyn
     if use_symmetries:
@@ -214,17 +232,23 @@ def cubic_bubble(
         h, i, j, scale = _sector_pairs(iq, transform, w, widths, temperature)
         sectors[iq] = (np.zeros((len(h), len(i)), dtype=complex), h, i, j, scale)
 
+    quartic = None
+    if include_v4:
+        quartic = QuarticResponse(transform, sectors, operations, w, widths, temperature)
     matrices = np.asarray(dyn.dynmats) / 2
     mean = np.zeros(len(w), dtype=complex)
     step = max(1, batch_size - batch_size % 2)
     tolerance = 32 * np.finfo(float).eps * max(1, np.abs(supercell.coords).max())
-    workers = min(workers, len(sectors))
+    workers = min(workers, len(quartic.pairs) if quartic is not None else len(sectors))
     with ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
         for start in range(0, ensemble.N, step):
             sl = slice(start, start + step)
-            z, f, rho = _project_batch(
-                ensemble, sl, weights[sl], supercell.coords, tolerance, modes, matrices, mass, inverse,
+            z, f, f4, rho = _project_batch(
+                ensemble, sl, weights[sl], supercell.coords, tolerance, modes,
+                matrices, mass, inverse, include_v4,
             )
+            if quartic is not None:
+                quartic.accumulate(z, f4, rho, pool)
             z, f, rho = _rotate_batch(z, f, rho, operations)
             mean += f @ rho
             if pool is None:
@@ -245,7 +269,26 @@ def cubic_bubble(
         _center_vertex(vertex, h, i, j, scale, mean, covariance, transform)
         vectors = modes.eigenvectors[iq] * mass[:, None]
         response = vectors @ vertex
-        results[iq] = -2 * (response @ _adjoint(response))
+        if quartic is None:
+            solution = _adjoint(response)
+        else:
+            system = quartic.system(iq)
+            rhs = _adjoint(response)
+            if len(rhs):
+                try:
+                    factor = cho_factor(system, lower=True, check_finite=False)
+                except np.linalg.LinAlgError:
+                    warnings.warn(
+                        f"Quartic response at q index {iq} is not positive definite",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                    solution = solve(system, rhs, assume_a="her", lower=True,
+                                     overwrite_a=True, check_finite=False)
+                else:
+                    solution = cho_solve(factor, rhs, check_finite=False)
+            else:
+                solution = rhs
+        results[iq] = -2 * (response @ solution)
 
     blocks = []
     for iq in selected:

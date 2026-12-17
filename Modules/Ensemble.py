@@ -3830,7 +3830,7 @@ Error while loading the julia module.
 
         q_indices are zero-based indices into current_dyn.q_tot. The result
         follows their order. With no selection, return all q blocks.
-        The cubic bubble can use multiple workers sharing the projected batches.
+        Both cubic and quartic response can use workers sharing the projected batches.
         Set the BLAS library to one thread per worker to avoid oversubscription.
         """
         from sscha.QSpace import free_energy_hessian
