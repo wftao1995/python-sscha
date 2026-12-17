@@ -3825,16 +3825,18 @@ Error while loading the julia module.
 
     def get_free_energy_hessian_qspace(self, include_v4=False, q_indices=None,
                                       use_symmetries=True, get_full_hessian=True,
-                                      batch_size=128):
+                                      batch_size=128, *, workers=1):
         """Return selected static Hessian blocks, in Ry/bohr², for a complete q grid.
 
         q_indices are zero-based indices into current_dyn.q_tot. The result
         follows their order. With no selection, return all q blocks.
+        The cubic bubble can use multiple workers sharing the projected batches.
+        Set the BLAS library to one thread per worker to avoid oversubscription.
         """
         from sscha.QSpace import free_energy_hessian
 
         return free_energy_hessian(self, include_v4, q_indices, use_symmetries,
-                                   get_full_hessian, batch_size)
+                                   get_full_hessian, batch_size, workers=workers)
 
     def get_free_energy_hessian(self, include_v4 = False, get_full_hessian = True, verbose = False, \
         use_symmetries = True, return_d3 = False, w_pols = None, timer=None, *, method=None):

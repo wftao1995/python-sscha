@@ -221,6 +221,7 @@ py.install_sources([
   'Modules/QSpace.py',
   'Modules/Relax.py',
   'Modules/SchaMinimizer.py',
+  'Modules/StaticHessian.py',
   'Modules/Tools.py',
   'Modules/Utilities.py',
   'Modules/cli.py',

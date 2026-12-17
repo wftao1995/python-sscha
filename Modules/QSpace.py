@@ -14,7 +14,7 @@ def _adjoint(matrix):
     return matrix.conj().swapaxes(-1, -2)
 
 
-def _symmetry_operators(structure, transform, symprec=1e-5):
+def _symmetry_operators(structure, transform, symprec=1e-5, *, input_grid=None):
     """Yield q permutations and Cartesian actions of compatible space-group operations."""
     import spglib
 
@@ -22,7 +22,8 @@ def _symmetry_operators(structure, transform, symprec=1e-5):
     inverse_cell = np.linalg.inv(cell)
     fractional = structure.coords @ inverse_cell
     species = np.asarray(structure.atoms)
-    operations = spglib.get_symmetry(structure.get_spglib_cell(), symprec=symprec)
+    input_structure = structure if input_grid is None else input_grid[0]
+    operations = spglib.get_symmetry(input_structure.get_spglib_cell(), symprec=symprec)
     if operations is None:
         raise ValueError(
             "spglib could not determine the symmetry of the reference structure"
@@ -32,9 +33,29 @@ def _symmetry_operators(structure, transform, symprec=1e-5):
     for label in np.unique(species):
         sites = np.flatnonzero(species == label)
         trees[label] = sites, cKDTree(fractional[sites] % 1, boxsize=1)
+    if input_grid is not None:
+        input_transform = input_grid[1]
+        basis = input_structure.unit_cell @ inverse_cell
+        inverse_basis = np.linalg.inv(basis)
+        seen = set()
     for rotation, translation in zip(
         operations["rotations"], operations["translations"]
     ):
+        if input_grid is not None:
+            try:
+                input_transform.q_indices(
+                    input_transform.q_keys @ np.rint(np.linalg.inv(rotation)).astype(int)
+                )
+            except KeyError:
+                continue
+            # Operations with the same rotation differ by a primitive translation.
+            # Its phase is already accounted for by momentum conservation.
+            key = tuple(rotation.ravel())
+            if key in seen:
+                continue
+            seen.add(key)
+            rotation = np.rint(basis.T @ rotation @ inverse_basis.T).astype(int)
+            translation = translation @ basis
         q_dest = transform.q_keys @ np.rint(np.linalg.inv(rotation)).astype(int)
         try:
             q_order = transform.q_indices(q_dest)
@@ -107,6 +128,34 @@ def _g_for_pairs(wi, wj, ai, aj, temperature):
     ) * 0.5
 
 
+def _sector_pairs(iq, transform, w, widths, temperature):
+    ndof = transform.ndof
+    nmode = transform.nq * ndof
+    h = np.arange(iq * ndof, (iq + 1) * ndof)
+    partner = transform.q_indices(transform.q_keys[iq] - transform.q_keys)
+    i = np.repeat(np.arange(nmode), ndof)
+    j = (np.repeat(partner, ndof**2) * ndof) + np.tile(np.arange(ndof), nmode)
+    kept = (i <= j) & (widths[i] > 0) & (widths[j] > 0)
+    i, j = i[kept], j[kept]
+    kernel = _g_for_pairs(w[i], w[j], widths[i], widths[j], temperature)
+    scale = (
+        np.sqrt(np.maximum(0, -0.5 * kernel) * np.where(i == j, 1, 2))
+        * widths[i]
+        * widths[j]
+    )
+    return h, i, j, scale
+
+
+def _center_vertex(vertex, h, i, j, scale, mean_force, covariance_inverse, transform):
+    ndof = transform.ndof
+    # Contractions of the inverse covariance with the average residual force.
+    conjugate = transform.minus_q[i // ndof] * ndof + i % ndof
+    vertex += mean_force[h, None] * (conjugate == j) * covariance_inverse[i]
+    vertex += (h[:, None] == i) * covariance_inverse[i] * mean_force[j].conj()
+    vertex += (h[:, None] == j) * covariance_inverse[j] * mean_force[i].conj()
+    vertex *= scale / 3
+
+
 def _curvature_block(
     iq,
     transform,
@@ -123,22 +172,11 @@ def _curvature_block(
     """Accumulate the cubic vertex and, if requested, one quartic pair block."""
     ndof = transform.ndof
     nmode = transform.nq * ndof
-    h = np.arange(iq * ndof, (iq + 1) * ndof)
-    partner = transform.q_indices(transform.q_keys[iq] - transform.q_keys)
-    i = np.repeat(np.arange(nmode), ndof)
-    j = (np.repeat(partner, ndof**2) * ndof) + np.tile(np.arange(ndof), nmode)
-    kept = (i <= j) & (widths[i] > 0) & (widths[j] > 0)
-    i, j = i[kept], j[kept]
+    h, i, j, scale = _sector_pairs(iq, transform, w, widths, temperature)
     if not len(i):
         return np.zeros((ndof, ndof), dtype=complex)
     covariance_inverse = np.zeros_like(widths)
     np.divide(1, widths**2, out=covariance_inverse, where=widths > 0)
-    kernel = _g_for_pairs(w[i], w[j], widths[i], widths[j], temperature)
-    scale = (
-        np.sqrt(np.maximum(0, -0.5 * kernel) * np.where(i == j, 1, 2))
-        * widths[i]
-        * widths[j]
-    )
     vertex = np.zeros((ndof, len(i)), dtype=complex)
     quartic = np.zeros((len(i), len(i)), dtype=complex) if include_v4 else None
     mean_force = np.zeros(nmode, dtype=complex)
@@ -165,12 +203,7 @@ def _curvature_block(
             if include_v4:
                 quartic -= (rho * (uu * scale)).T @ (uf * scale).conj()
 
-    # Contractions of the inverse covariance with the average residual force.
-    conjugate = transform.minus_q[i // ndof] * ndof + i % ndof
-    vertex += mean_force[h, None] * (conjugate == j) * covariance_inverse[i]
-    vertex += (h[:, None] == i) * covariance_inverse[i] * mean_force[j].conj()
-    vertex += (h[:, None] == j) * covariance_inverse[j] * mean_force[i].conj()
-    vertex *= scale / 3
+    _center_vertex(vertex, h, i, j, scale, mean_force, covariance_inverse, transform)
     if include_v4:
         quartic = (quartic + _adjoint(quartic)) * 0.25
         quartic.flat[:: len(i) + 1] += 1
@@ -198,17 +231,25 @@ def free_energy_hessian(
     use_symmetries=True,
     get_full_hessian=True,
     batch_size=128,
+    *,
+    workers=1,
 ):
     """Compute q blocks in Ry/bohr², in the original input q order by default.
 
     Crystal translations and vertex index permutations are enforced. When
     use_symmetries is true, also average the vertices over space-group
     operations compatible with the supercell. The input ensemble is read-only.
+    With fourth order disabled, batches of configurations are projected once
+    and shared by workers contracting different external momentum sectors.
     """
     if ensemble.units != "default":
         raise ValueError("q-space Hessian requires the ensemble's default units")
     if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
+    if not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    if include_v4 and workers != 1:
+        raise ValueError("Parallel q sectors are available for the cubic bubble only")
     if ensemble.current_dyn.structure.one_dim_axis is not None:
         raise ValueError("q-space Hessians currently require bulk acoustic modes")
     dyn = ensemble.current_dyn
@@ -216,7 +257,6 @@ def free_energy_hessian(
         ensemble.supercell, get_itau=True
     )
     transform = SupercellFourier(dyn.structure, structure, dyn.q_tot, atom_map)
-    modes = FourierModes(dyn, transform)
     requested = np.arange(transform.nq) if q_indices is None else np.asarray(q_indices)
     if (
         requested.ndim != 1
@@ -238,6 +278,19 @@ def free_energy_hessian(
     if np.shape(ensemble.forces) != (ensemble.N, structure.N_atoms, 3):
         raise ValueError("Ensemble forces must have shape (nconfig, N_supercell, 3)")
 
+    if not len(requested):
+        return np.empty((0, transform.ndof, transform.ndof), dtype=complex)
+
+    if not include_v4:
+        from sscha.StaticHessian import cubic_bubble
+
+        correction = cubic_bubble(
+            ensemble, structure, atom_map, transform, requested, weights,
+            use_symmetries, batch_size, workers,
+        )
+        return correction + np.asarray(dyn.dynmats)[requested] if get_full_hessian else correction
+
+    modes = FourierModes(dyn, transform)
     w = modes.frequencies.ravel() / 2
     # Measure displacements from the current reference structure. Recompute
     # residual harmonic forces because Fourier reweighting can leave the

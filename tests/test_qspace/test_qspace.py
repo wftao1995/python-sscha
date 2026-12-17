@@ -184,3 +184,49 @@ def test_qspace_compute_ensemble_batches(previously_computed):
     assert ens.force_computed.all()
     assert ens.stress_computed.all()
     assert np.isfinite(ens.get_fourier_gradient()[0]).all()
+
+
+def test_streamed_bubble_folds_centered_cell_with_mixed_pairs(monkeypatch):
+    from sscha import StaticHessian
+
+    dyn = crystal(3)
+    dyn.structure.atoms = ["Na", "Na"]
+    dyn.structure.build_masses()
+    for index, q in enumerate(dyn.q_tot):
+        angle = 2 * np.pi * (q @ dyn.structure.unit_cell[0])
+        diagonal = 0.18 + 0.05 * (1 - np.cos(angle))
+        coupling = -0.09 * (1 + np.exp(-1j * angle))
+        block = [[diagonal, coupling], [coupling.conjugate(), diagonal]]
+        dyn.dynmats[index] = np.kron(block, np.eye(3))
+
+    supercell, atom_map = dyn.structure.generate_supercell(dyn.GetSupercell(), get_itau=True)
+    transform = SupercellFourier(dyn.structure, supercell, dyn.q_tot, atom_map)
+    _, primitive, _ = StaticHessian._primitive_grid(dyn, supercell, atom_map, transform)
+    assert (primitive.nq, primitive.nat) == (6, 1)
+
+    # Exercise equal and unequal weights, broken pairing, and a partial batch.
+    ens = Ensemble(dyn, 120)
+    rng = np.random.default_rng(91)
+    u = rng.normal(scale=0.04, size=(4, supercell.N_atoms, 3))
+    displacements = np.stack((u, -u), axis=1).reshape(8, supercell.N_atoms, 3)[:-1]
+    displacements[4, 0, 0] += 0.01
+    structures = []
+    for displacement in displacements:
+        config = supercell.copy()
+        config.coords += displacement
+        structures.append(config)
+    ens.init_from_structures(structures)
+    ens.forces[:] = ens.sscha_forces + rng.normal(scale=0.01, size=ens.xats.shape)
+    ens.rho = np.array([0.7, 0.7, 0.8, 1.2, 1.1, 1.1, 0.9])
+    # One frame per batch and the conventional grid give an independent
+    # contraction over both members of each antithetic pair.
+    with monkeypatch.context() as patch:
+        patch.setattr(StaticHessian, "_primitive_grid", lambda d, sc, mapping, grid: (d, grid, None))
+        reference = ens.get_free_energy_hessian_qspace(get_full_hessian=False, batch_size=1)
+    before = [x.copy() for x in (ens.xats, ens.forces, ens.rho)]
+    actual = ens.get_free_energy_hessian_qspace(
+        q_indices=[2, 0, 2, 1], get_full_hessian=False, batch_size=5, workers=2,
+    )
+    np.testing.assert_allclose(actual, reference[[2, 0, 2, 1]], atol=1e-13, rtol=1e-10)
+    for original, after in zip(before, (ens.xats, ens.forces, ens.rho)):
+        np.testing.assert_array_equal(original, after)
