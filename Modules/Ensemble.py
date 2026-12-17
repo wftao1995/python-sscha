@@ -4521,6 +4521,14 @@ Error while loading the julia module.
 
         self.rho = self.rho[good_mask]
 
+        if getattr(self, "qspace", False):
+            # The reference displacements and transformed forces use the
+            # same configuration ordering as xats, including an empty subset.
+            self.u_disps_original = self.u_disps_original[good_mask]
+            self.u_disps_original_qspace = self.u_disps_original_qspace[good_mask]
+            self.forces_qspace = self.forces_qspace[good_mask]
+            self._q_weight_reference = None
+
         # Check everything and update the weights
         self.update_weights(self.current_dyn, self.current_T)
 

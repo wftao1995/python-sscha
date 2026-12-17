@@ -154,3 +154,33 @@ def test_batched_realspace_gradient_matches_fortran():
         )
         result = _realspace_gradient(r, u, f, freq, pols, trans, T, mass[kinds - 1])
         np.testing.assert_allclose(result, ref, atol=1e-12)
+
+
+@pytest.mark.parametrize("previously_computed", [0, 3])
+def test_qspace_compute_ensemble_batches(previously_computed):
+    class HarmonicBatch:
+        def compute_ensemble(self, batch, calculator, get_stress):
+            batch.energies[:], batch.forces[:] = calculator.get_energy_forces(
+                None, displacement=batch.u_disps
+            )
+            batch.stresses[:] = 0
+            batch.force_computed[:] = True
+            batch.stress_computed[:] = get_stress
+
+    dyn = crystal(3)
+    ens = Ensemble(dyn, 150, qspace=True)
+    ens.generate(8)
+    reference_positions = ens.xats.copy()
+    ens.energies[:], ens.forces[:] = dyn.get_energy_forces(
+        None, displacement=ens.u_disps
+    )
+    ens.force_computed[:previously_computed] = True
+    ens.stress_computed[:previously_computed] = True
+    ens.compute_ensemble(dyn, cluster=HarmonicBatch(), verbose=False)
+
+    np.testing.assert_array_equal(ens.xats, reference_positions)
+    np.testing.assert_allclose(ens.forces, ens.sscha_forces, atol=1e-12)
+    np.testing.assert_allclose(ens.rho, 1)
+    assert ens.force_computed.all()
+    assert ens.stress_computed.all()
+    assert np.isfinite(ens.get_fourier_gradient()[0]).all()
