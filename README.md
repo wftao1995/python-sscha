@@ -25,6 +25,50 @@ Note, the first time you start up a sscha calculation, the code will download (t
 needed by the python-julia interface. This process may fail if you do not have an internet connection available.
 Note that Julia is not mandatory, as the code will fall back to the old Fortran implementation (prior to version 1.4) and continue to run.
 
+## q-space calculations on the large-supercell branch
+
+Install the matching CellConstructor branch alongside this branch. The
+q-space backend keeps one polarization block per wave vector and uses FFTs
+for diagonal supercells. Gaussian sampling, harmonic forces, reweighting,
+the preconditioned gradient, bulk stress and the static free-energy
+Hessian use the q-space representation. It runs with NumPy and SciPy.
+
+```python
+from sscha.Ensemble import Ensemble
+from sscha.SchaMinimizer import SSCHA_Minimizer
+
+ensemble = Ensemble(dyn, temperature, qspace=True)
+ensemble.generate(256)
+ensemble.compute_ensemble(calculator, compute_stress=True)
+minimizer = SSCHA_Minimizer(ensemble)
+minimizer.use_spglib = True
+minimizer.init()
+minimizer.run()
+
+hessian = ensemble.get_free_energy_hessian()
+selected = ensemble.get_free_energy_hessian_qspace(
+    include_v4=True, q_indices=[0, 5], batch_size=128
+)
+```
+
+The selected array contains one Cartesian block per requested zero-based
+index into `ensemble.current_dyn.q_tot`, in Ry/bohr². The q-space Hessian
+also works with a conventionally generated ensemble through
+`get_free_energy_hessian(method="qspace")`. It enforces translation and
+vertex permutation symmetry and optionally averages over compatible
+space-group operations. Its quartic solve still stores a dense matrix of
+pairs within a single momentum sector. Use `method="dense"` for complete
+real-space vertex output.
+
+The minimizer and Hessian entry points require a bulk periodic structure
+with a complete commensurate grid and CellConstructor's diagonal supercell
+dimensions. For an explicit integer skew supercell, the lower-level
+`SupercellFourier` and `FourierModes` accept the matching geometry and atom
+map and use a direct character transform in batches. q-space Gaussian
+sampling draws a different realization for the same seed. Use
+`ensemble.generate(..., sampling="dense")` when exact legacy draws, Sobol
+sampling or displacement projections are needed.
+
 ## Video lessons from  the 2023 School are available
 
 The full recordings, both of theoretical lectures, tutorials and Hands-on sessions can be found

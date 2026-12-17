@@ -218,6 +218,7 @@ py.install_sources([
   'Modules/Minimizer.py',
   'Modules/Optimizer.py',
   'Modules/Parallel.py',
+  'Modules/QSpace.py',
   'Modules/Relax.py',
   'Modules/SchaMinimizer.py',
   'Modules/Tools.py',

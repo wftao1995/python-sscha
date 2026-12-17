@@ -292,6 +292,10 @@ class SSCHA_Minimizer(object):
             if value and not Ensemble.__JULIA_EXT__:
                 raise ValueError("Error, Julia is not available")
 
+    @property
+    def _uses_fourier_gradient(self):
+        return self.use_julia or getattr(self.ensemble, "qspace", False)
+
     def set_minimization_step(self, step):
         """
         Set an uniform minimization step for both the dynamical matrix and the structure minimization.
@@ -347,7 +351,7 @@ class SSCHA_Minimizer(object):
         #dyn_grad, err = self.ensemble.get_fc_from_self_consistency(True, True)
         if self.minim_dyn:
             if self.precond_dyn:
-                if self.use_julia:
+                if self._uses_fourier_gradient:
                     if timer is not None:
                         dyn_grad, err = timer.execute_timed_function(self.ensemble.get_fourier_gradient)
                     else:
@@ -376,7 +380,11 @@ class SSCHA_Minimizer(object):
         if self.minim_dyn:
             if not self.neglect_symmetries:
                 # Check if the symmetries must be applied in the supercell
-                if self.use_spglib:
+                if self.use_spglib and getattr(self.ensemble, "qspace", False):
+                    from sscha.QSpace import symmetrize_blocks
+                    dyn_grad = symmetrize_blocks(self.dyn, dyn_grad,
+                                                 self.ensemble._q_modes.transform)
+                elif self.use_spglib:
                     # Check if we have a supercell
                     supercell = self.dyn.GetSupercell()
                     n_cell = np.prod(supercell)
@@ -495,7 +503,7 @@ class SSCHA_Minimizer(object):
         if self.minim_struct:
             t1 = time.time()
             # Get the gradient of the free-energy respect to the structure
-            if self.use_julia:
+            if self._uses_fourier_gradient:
                 struct_grad_reshaped, struct_grad_err = self.ensemble.get_fourier_forces(get_error=True)
                 struct_grad_reshaped *= -1
             else:
@@ -507,7 +515,7 @@ class SSCHA_Minimizer(object):
             # Preconditionate the gradient for the wyckoff minimization
             if self.precond_wyck:
                 w_pols = None
-                if len(self.dyn.q_tot) == 1:
+                if len(self.dyn.q_tot) == 1 and self.ensemble.current_pols is not None:
                     w_pols = (self.ensemble.current_w, self.ensemble.current_pols)
 
                 if timer:
@@ -594,7 +602,7 @@ Error, the custom_function_gradient must have either 2 or 3 arguments:
 
         # Store the gradient in the minimization
         self.__gc__.append( np.sqrt(np.sum( np.abs(dyn_grad)**2)))
-        if self.use_julia:
+        if self._uses_fourier_gradient:
             self.__gc_err__.append(np.real(err))
         else:
             self.__gc_err__.append( np.sqrt(np.sum( np.abs(err)**2)))
@@ -1004,7 +1012,7 @@ Error, exceeded the maximum number of step with an imaginary frequency ({}).
 
         NOTE: it is equivalent to call self.ensemble.update_weights(self.dyn, self.ensemble.current_T)
         """
-        if not self.use_julia:
+        if not self._uses_fourier_gradient:
             if timer:
                 timer.execute_timed_function(self.ensemble.update_weights, self.dyn, self.ensemble.current_T)
             else:
@@ -1076,6 +1084,9 @@ Error, exceeded the maximum number of step with an imaginary frequency ({}).
         if self.timer is None and init_timer:
             self.timer = CC.Timer.Timer(active=True)
 
+        if getattr(self.ensemble, "qspace", False) and self.minim_dyn and not self.precond_dyn:
+            raise ValueError("q-space minimization requires the preconditioned gradient")
+
         if (not self.minim_dyn) and (not self.minim_struct):
             raise ValueError("Error, either one of minim_dyn or minim_struct should be True.")
 
@@ -1103,7 +1114,12 @@ Maybe data_dir is missing from your input?"""
                 self.N_symmetries = qe_sym.QE_nsym
 
                 # Symmetrize the dynamical matrix
-                self.dyn.SymmetrizeSupercell()
+                if getattr(self.ensemble, "qspace", False):
+                    from sscha.QSpace import symmetrize_blocks
+                    self.dyn.dynmats = list(symmetrize_blocks(
+                        self.dyn, np.asarray(self.dyn.dynmats), self.ensemble._q_modes.transform))
+                else:
+                    self.dyn.SymmetrizeSupercell()
             else:
                 fcq = np.array(self.dyn.dynmats)
                 qe_sym.SymmetrizeFCQ(fcq, self.dyn.q_stars, asr = "custom")
@@ -1161,7 +1177,7 @@ Maybe data_dir is missing from your input?"""
         #grad = self.ensemble.get_fc_from_self_consistency(True, False)
         if verbosity:
             print ("Get the gradient for the first time...")
-        if self.use_julia:
+        if self._uses_fourier_gradient:
             if self.timer:
                 grad, err_grad = self.timer.execute_timed_function(self.ensemble.get_fourier_gradient)
             else:
@@ -1316,10 +1332,9 @@ WARNING, the preconditioning is activated together with a root representation.
             self.__fe__.append(np.real(fe))
             self.__fe_err__.append(np.real(err))
 
-            if timer is not None:
-                harm_fe = timer.execute_timed_function(self.dyn.GetHarmonicFreeEnergy, self.ensemble.current_T, w_pols = (self.ensemble.current_w, self.ensemble.current_pols)) / np.prod(self.ensemble.supercell)
-            else:
-                harm_fe = self.dyn.GetHarmonicFreeEnergy(self.ensemble.current_T, w_pols = (self.ensemble.current_w, self.ensemble.current_pols)) / np.prod(self.ensemble.supercell)
+            harmonic = self.ensemble.get_harmonic_free_energy
+            harm_fe = (timer.execute_timed_function(harmonic) if timer else harmonic())
+            harm_fe /= np.prod(self.ensemble.supercell)
             anharm_fe = np.real(fe - harm_fe)
 
             # Compute the KL ratio
@@ -1499,14 +1514,15 @@ WARNING, the preconditioning is activated together with a root representation.
                                                   self.dyn.structure.coords[i,2]))
             print ()
             print (" ==== FINAL FREQUENCIES [cm-1] ==== ")
-            #super_dyn = self.dyn.GenerateSupercellDyn(self.ensemble.supercell)
-            super_struct = self.dyn.structure.generate_supercell(self.dyn.GetSupercell())
-            w = self.ensemble.current_w.copy()
-            pols = self.ensemble.current_pols
-
-            #w, pols = super_dyn.DyagDinQ(0)
-            trans = super_struct.get_asr_modes(pols)
-            # trans = CC.Methods.get_translations(pols, super_struct.get_masses_array())
+            if getattr(self.ensemble, "qspace", False):
+                modes = self.ensemble._q_modes
+                order = np.argsort(modes.frequencies.ravel())
+                w = modes.frequencies.ravel()[order]
+                trans = modes.translations.ravel()[order]
+            else:
+                super_struct = self.dyn.structure.generate_supercell(self.dyn.GetSupercell())
+                w = self.ensemble.current_w
+                trans = super_struct.get_asr_modes(self.ensemble.current_pols)
 
             for i in range(len(w)):
                 print ("Mode %5d:   freq %16.8f cm-1  | is asr? " % (i+1, w[i] * __RyToCm__), trans[i])
@@ -1526,6 +1542,13 @@ WARNING, the preconditioning is activated together with a root representation.
         # Avoid the check if the dynamical matrix has been computed.
         if not self.minim_dyn:
             return False
+
+        if getattr(self.ensemble, "qspace", False):
+            modes = self.ensemble._q_modes
+            w = modes.frequencies
+            keep = (np.abs(w) > CC.Phonons.__EPSILON_W__ if self.ensemble.ignore_small_w
+                    else ~modes.translations)
+            return bool(np.any(w[keep] < 0))
 
         w = self.ensemble.current_w
         pols = self.ensemble.current_pols

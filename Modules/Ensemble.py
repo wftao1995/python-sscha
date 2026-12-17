@@ -158,10 +158,50 @@ def _spectrum_key(dyn, frequencies):
                         *dyn.dynmats)
 
 
+def _batch_quadratic(displacements, precision):
+    values = np.empty(len(displacements))
+    for start in range(0, len(values), 128):
+        batch = slice(start, start + 128)
+        u = displacements[batch]
+        values[batch] = np.einsum("si,si->s", u @ precision, u) * __A_TO_BOHR__**2
+    return values
+
+
+def _realspace_gradient(rho, u, forces, frequencies, vectors, translations, temperature, masses):
+    """Preconditioned real-space gradient and ratio-estimator errors via BLAS."""
+    n = len(rho)
+    size = vectors.shape[0]
+    u = np.reshape(u, (n, size))
+    forces = np.reshape(forces, (n, size))
+    # Mass-weighted covariance inverse, applied in the mode basis. Match
+    # get_upsilon_matrix's temperature cutoff and translational projector.
+    factors = 2 * frequencies.copy()
+    if temperature > 0.01:
+        factors *= np.tanh(frequencies / (6.336857346553283e-6 * temperature))
+    factors[translations] = 0
+    mass = np.sqrt(np.repeat(masses, 3))
+    first = np.zeros((size, size))
+    mixed = np.zeros_like(first)
+    second = np.zeros_like(first)
+    for start in range(0, n, 128):
+        sl = slice(start, start + 128)
+        modes = ((u[sl] * mass) @ vectors) * factors
+        x = ((modes @ vectors.T) * mass) * rho[sl, None]
+        f = forces[sl]
+        first += x.T @ f
+        mixed += x.T @ (rho[sl, None] * f)
+        second += (x * x).T @ (f * f)
+    total = rho.sum()
+    first /= total
+    variance = np.maximum(second - 2 * first * mixed + first**2 * np.dot(rho, rho), 0)
+    grad = (first + first.T) * 0.5
+    return grad, np.sqrt(variance * n / (n - 1)) / total
+
+
 class Ensemble:
     __debug_index__ = 0
 
-    def __init__(self, dyn0, T0, supercell = None, **kwargs):
+    def __init__(self, dyn0, T0, supercell = None, *, qspace=False, **kwargs):
         """
         PREPARE THE ENSEMBLE
         ====================
@@ -178,6 +218,9 @@ class Ensemble:
                 The temperature used to generate the ensemble.
             supercell: optional, list of int
                 The supercell dimension. If not provided, it will be determined by dyn0
+            qspace: bool
+                Use a translation-resolved backend for bulk preconditioned
+                minimization and Gaussian sampling.
             **kwargs : any other attribute of the ensemble
         """
 
@@ -227,6 +270,10 @@ class Ensemble:
         self.ignore_small_w = False
 
         # The original dynamical matrix used to generate the ensemble
+        self.qspace = qspace
+        self._q_modes = None
+        self._q_modes_0 = None
+        self._q_weight_reference = None
         self._reference_quadratic = None
         self.dyn_0 = dyn0.Copy()
         self.T0 = T0
@@ -269,7 +316,7 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
 
         # Flag to use the fourier gradient
         # If true, avoid to compute the forces in real space at all.
-        self.fourier_gradient = __JULIA_EXT__
+        self.fourier_gradient = self.qspace or __JULIA_EXT__
 
         # Prepare the atoms in the supercell structure
         super_struct, itau = dyn0.structure.generate_supercell(self.supercell, get_itau=True)
@@ -342,10 +389,22 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
             super(Ensemble, self).__setattr__(name, value)
 
         if name == "dyn_0":
-            self.w_0, self.pols_0, self.w_q_0, self.pols_q_0 = value.DiagonalizeSupercell(return_qmodes=True)
+            if getattr(self, "qspace", False):
+                from cellconstructor.Fourier import FourierModes
+
+                if value.structure.one_dim_axis is not None:
+                    raise ValueError("q-space minimization supports bulk acoustic modes")
+                self._q_modes_0 = self._q_modes = FourierModes(value)
+                self._q_weight_reference = None
+                self.w_0 = np.sort(self._q_modes.frequencies.ravel())
+                self.pols_0 = None
+                self.w_q_0 = self._q_modes.frequencies.T
+                self.pols_q_0 = self._q_modes.eigenvectors.transpose(1, 2, 0)
+            else:
+                self.w_0, self.pols_0, self.w_q_0, self.pols_q_0 = value.DiagonalizeSupercell(return_qmodes=True)
             self.current_dyn = value.Copy()
             self.current_w = self.w_0.copy()
-            self.current_pols = self.pols_0.copy(order="F")
+            self.current_pols = None if self.pols_0 is None else self.pols_0.copy(order="F")
             self.w_q_current = self.w_q_0.copy()
             self.pols_q_current = self.pols_q_0.copy()
             self._original_spectrum = _spectrum_key(value, self.w_0)
@@ -357,7 +416,99 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
         w = self.w_0 if original else self.current_w
         if key == _spectrum_key(dyn, w):
             return w
+        if getattr(self, "qspace", False):
+            from cellconstructor.Fourier import FourierModes
+
+            return np.sort(FourierModes(dyn).frequencies.ravel())
         return dyn.DiagonalizeSupercell()[0]
+
+    def _refresh_qspace(self, dyn):
+        from cellconstructor.Fourier import SupercellFourier
+        from sscha.QSpace import harmonic_response
+
+        structure, atom_map = dyn.structure.generate_supercell(self.supercell, get_itau=True)
+        transform = SupercellFourier(dyn.structure, structure, dyn.q_tot, atom_map)
+        reference = self._q_modes_0.transform
+        if not (np.array_equal(transform.q_keys, reference.q_keys)
+                and np.array_equal(transform.atom_order, reference.atom_order)
+                and dyn.structure.atoms == self.dyn_0.structure.atoms):
+            raise ValueError("The q grid, atom order and species must remain fixed within an ensemble")
+
+        positions = self.xats.reshape(self.N, structure.N_atoms, 3)
+        u = (positions - structure.coords).reshape(self.N, 3 * structure.N_atoms)
+        uq = transform.forward(u)
+        energies, harmonic_forces = harmonic_response(dyn, uq)
+        return structure, transform, u, uq, energies, harmonic_forces
+
+    def _set_qspace_arrays(self, structure, transform, u, uq, energies, harmonic_forces):
+        self.supercell_structure = structure
+        self.u_disps = u
+        self.u_disps_qspace = uq.swapaxes(1, 2)
+        self.sscha_energies = energies
+        self.sscha_forces_qspace = harmonic_forces.swapaxes(1, 2)
+        self.sscha_forces = transform.inverse(harmonic_forces, real=True).reshape(self.N, structure.N_atoms, 3)
+
+    def _init_qspace_population(self, transform_forces=True):
+        reference = self._q_modes_0.transform
+        self.u_disps_original = (self.xats - self.supercell_structure_original.coords).reshape(
+            self.N, 3 * self.supercell_structure_original.N_atoms)
+        self.u_disps_original_qspace = reference.forward(self.u_disps_original).swapaxes(1, 2)
+        self._q_weight_reference = None
+        state = self._refresh_qspace(self.current_dyn)
+        self._set_qspace_arrays(*state)
+        transform = state[1]
+        force = self.forces.reshape(self.N, 3 * self.supercell_structure.N_atoms)
+        self.forces_qspace = (transform.forward(force).swapaxes(1, 2) if transform_forces
+                              else np.zeros_like(self.u_disps_qspace))
+
+    def _update_qspace_weights(self, dyn, temperature):
+        from cellconstructor.Fourier import FourierModes
+        from sscha.QSpace import sampling_exponent
+
+        if not np.isfinite(temperature) or temperature < 0:
+            raise ValueError("Temperature must be finite and nonnegative")
+        state = self._refresh_qspace(dyn)
+        modes = FourierModes(dyn, state[1])
+        reference = self._q_modes_0
+        original_u = self.u_disps_original_qspace.swapaxes(1, 2)
+        key = _fingerprint(self.T0, self.ignore_small_w, reference.frequencies,
+                           reference.eigenvectors, reference.sqrt_mass, original_u)
+        if self._q_weight_reference is None or self._q_weight_reference[0] != key:
+            exponent = sampling_exponent(reference, self.T0, original_u, self.ignore_small_w)
+            self._q_weight_reference = (key, exponent)
+        old, reference_count = self._q_weight_reference[1]
+        trial, trial_count = sampling_exponent(modes, temperature, state[3], self.ignore_small_w)
+        if reference_count != trial_count:
+            raise np.linalg.LinAlgError("The auxiliary matrices exclude different numbers of modes")
+        weights = np.exp(trial - old)
+        self.current_dyn = dyn.Copy()
+        self.current_T = temperature
+        self._q_modes = modes
+        self.current_w = np.sort(modes.frequencies.ravel())
+        self._current_spectrum = _spectrum_key(dyn, self.current_w)
+        self.w_q_current = modes.frequencies.T
+        self.pols_q_current = modes.eigenvectors.transpose(1, 2, 0)
+        self._set_qspace_arrays(*state)
+        self.rho = weights
+
+    def get_harmonic_free_energy(self):
+        """Return the harmonic free energy of the current reference in Ry."""
+        if not getattr(self, "qspace", False):
+            return self.current_dyn.GetHarmonicFreeEnergy(
+                self.current_T, w_pols=(self.current_w, self.current_pols))
+        modes = self._q_modes
+        excluded = modes.translations
+        locked = np.abs(modes.frequencies) < CC.Phonons.__EPSILON__
+        if np.count_nonzero(locked) > np.count_nonzero(excluded):
+            excluded = locked
+        w = modes.frequencies[~excluded]
+        if np.any(w < 0):
+            raise ValueError("The dynamical matrix has imaginary frequencies")
+        energy = np.sum(w / 2)
+        if self.current_T > 0:
+            kt = CC.Units.K_B / CC.Units.RY_TO_EV * self.current_T
+            energy += kt * np.sum(np.log(-np.expm1(-w / kt)))
+        return energy
 
     def _reference_uYu(self, scale):
         # The reference population is usually fixed across many trial steps.
@@ -497,6 +648,11 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
         super_struct, itau = self.dyn_0.structure.generate_supercell(self.supercell, get_itau=True)
         self.supercell_structure = super_struct
         self.itau = itau + 1
+
+        if getattr(self, "qspace", False):
+            self.supercell_structure_original = super_struct
+            self._init_qspace_population()
+            return
 
         nat = self.dyn_0.structure.N_atoms
         nq = self.q_grid.shape[0]
@@ -1326,7 +1482,17 @@ Error, the following stress files are missing from the ensemble:
         #self.sscha_energies[:], self.sscha_forces[:,:,:] = self.dyn_0.get_energy_forces(None, displacement = self.u_disps)
 
         # Initialize the vectors in fourier space
-        if self.fourier_gradient:
+        if getattr(self, "qspace", False):
+            self.supercell_structure_original = super_struct
+            self.current_dyn = self.dyn_0.Copy()
+            self.current_T = self.T0
+            self._q_modes = self._q_modes_0
+            self.current_w = self.w_0.copy()
+            self._current_spectrum = self._original_spectrum
+            self.w_q_current = self.w_q_0
+            self.pols_q_current = self.pols_q_0
+            self._init_qspace_population(transform_forces=False)
+        elif self.fourier_gradient:
             self.u_disps_qspace = julia.Main.vector_r2q(
                 self.u_disps,
                 self.q_grid,
@@ -1394,6 +1560,9 @@ Error, the following stress files are missing from the ensemble:
         Setup the inverse q points.
 
         This subroutine identifies the inverse of each q point from the dynamical matrix"""
+        if getattr(self, "qspace", False):
+            self.q_opposite_index = self._q_modes.transform.minus_q + 1
+            return
         if self.fourier_gradient:
             bg = self.current_dyn.structure.get_reciprocal_vectors() / (2* np.pi )
             self.q_opposite_index = julia.Main.get_opposite_q(
@@ -1403,7 +1572,7 @@ Error, the following stress files are missing from the ensemble:
 
 
 
-    def generate(self, N, evenodd = True, project_on_modes = None, sobol = False, sobol_scramble = False, sobol_scatter = 0.0):
+    def generate(self, N, evenodd = True, project_on_modes = None, sobol = False, sobol_scramble = False, sobol_scatter = 0.0, *, sampling=None):
         """
         GENERATE THE ENSEMBLE
         =====================
@@ -1427,8 +1596,14 @@ Error, the following stress files are missing from the ensemble:
                 Set the optional scrambling of the generated numbers taken from the Sobol sequence.
             sobol_scatter : real (0.0 to 1) (Deafault = 0.0)
                 Set the scatter parameter to displace the Sobol positions randommly.
+            sampling : {"dense", "qspace"}, optional
+                Use the ensemble's backend when omitted.
 
         """
+
+        if sampling is None:
+            sampling = "qspace" if getattr(self, "qspace", False) else "dense"
+        sample_options = {} if sampling == "dense" else {"sampling": sampling}
 
         if evenodd and (N % 2 != 0):
             raise ValueError("Error, evenodd allowed only with an even number of random structures")
@@ -1441,7 +1616,7 @@ Error, the following stress files are missing from the ensemble:
 
         structures = []
         if evenodd:
-            structs = self.dyn_0.ExtractRandomStructures(N // 2, self.T0, project_on_vectors = project_on_modes, lock_low_w = self.ignore_small_w, sobol = sobol, sobol_scramble = sobol_scramble, sobol_scatter = sobol_scatter)  # normal Sobol generator****Diegom_test****
+            structs = self.dyn_0.ExtractRandomStructures(N // 2, self.T0, project_on_vectors = project_on_modes, lock_low_w = self.ignore_small_w, sobol = sobol, sobol_scramble = sobol_scramble, sobol_scatter = sobol_scatter, **sample_options)  # normal Sobol generator****Diegom_test****
 
 
 
@@ -1452,7 +1627,7 @@ Error, the following stress files are missing from the ensemble:
                 new_s.coords = super_struct.coords - new_s.get_displacement(super_struct)
                 structures.append(new_s)
         else:
-            structures = self.dyn_0.ExtractRandomStructures(N, self.T0, project_on_vectors = project_on_modes, lock_low_w = self.ignore_small_w, sobol = sobol, sobol_scramble = sobol_scramble, sobol_scatter = sobol_scatter)  # normal Sobol generator****Diegom_test****
+            structures = self.dyn_0.ExtractRandomStructures(N, self.T0, project_on_vectors = project_on_modes, lock_low_w = self.ignore_small_w, sobol = sobol, sobol_scramble = sobol_scramble, sobol_scatter = sobol_scatter, **sample_options)  # normal Sobol generator****Diegom_test****
 
 
         # Enforce all the processors to share the same structures
@@ -1690,6 +1865,10 @@ Error, the following stress files are missing from the ensemble:
                 The new temperature.
         """
 
+        if getattr(self, "qspace", False):
+            self._update_qspace_weights(new_dynamical_matrix, newT)
+            return
+
         self.current_T = newT
 
         # Check if the dynamical matrix has changed
@@ -1915,6 +2094,10 @@ DETAILS OF ERROR:
                 Since it is the most time consuming part, it can be safely avoided.
         """
 
+        if getattr(self, "qspace", False):
+            self._update_qspace_weights(new_dynamical_matrix, newT)
+            return
+
         self.current_T = newT
 
         # Check if the dynamical matrix has changed
@@ -2030,54 +2213,25 @@ DETAILS OF ERROR:
             print( " rho saved in ", "rho_%05d.dat" % self.__debug_index__)
 
 
-        # Get the covariance matrices of the ensemble
-        if timer:
-            ups_new = np.real(timer.execute_timed_function(new_dynamical_matrix.GetUpsilonMatrix, self.current_T, w_pols = (w_new, pols)))
-            ups_old = np.real(timer.execute_timed_function(self.dyn_0.GetUpsilonMatrix, self.T0, w_pols = (w_original, pols_original)))
-        else:
-            ups_new = np.real(new_dynamical_matrix.GetUpsilonMatrix(self.current_T, w_pols = (w_new, pols)))
-            ups_old = np.real(self.dyn_0.GetUpsilonMatrix(self.T0, w_pols = (w_original, pols_original)))
-
-        # Get the normalization ratio
-        #norm = np.sqrt(np.abs(np.linalg.det(ups_new) / np.linalg.det(ups_old)))
-        norm = np.prod( old_a / new_a)
-
+        # Apply the quadratic forms in bounded BLAS batches. Retain at
+        # most one dense precision matrix while evaluating the two states.
         t2 = time.time()
-
-        rho_tmp = np.ones( self.N, dtype = np.float64) * norm
+        precision = new_dynamical_matrix.GetUpsilonMatrix(self.current_T, w_pols=(w_new, pols))
+        v_new = _batch_quadratic(self.u_disps, precision.real)
+        del precision
+        precision = self.dyn_0.GetUpsilonMatrix(self.T0, w_pols=(w_original, pols_original))
+        v_old = _batch_quadratic(old_disps, precision.real)
+        norm = np.prod(old_a / new_a)
         if __DEBUG_RHO__:
             print("Norm factor:", norm)
-
-        uYu = np.zeros(self.N, dtype = np.float64)
-
-        for i in range(self.N):
-            v_new = self.u_disps[i, :].dot(ups_new.dot(self.u_disps[i, :])) * __A_TO_BOHR__**2
-            v_old = old_disps[i, :].dot(ups_old.dot(old_disps[i, :])) * __A_TO_BOHR__**2
-
-            uYu[i] = v_new
-            if __DEBUG_RHO__:
-                print("CONF {} | displacement = {}".format(i, v_new - v_old))
-            rho_tmp[i] *= np.exp(-0.5 * (v_new - v_old) )
-        # Lets try to use this one
+            for i, difference in enumerate(v_new - v_old):
+                print("CONF {} | displacement = {}".format(i, difference))
+        rho_tmp = norm * np.exp(-0.5 * (v_new - v_old))
         self.rho = rho_tmp
 
-
-
-        #print("\n".join(["%8d) %16.8f" % (i+1, r) for i, r in enumerate(self.rho)]))
-
-        #np.savetxt("upsilon_%05d.dat" % self.__debug_index__, ups_new)
-        #np.savetxt("d_upsilon_%05d.dat" % self.__debug_index__, dups)
-
-
-        #print "RHO:", self.rho
-
-        #for i in range(self.N):
-            # Get the new displacement
-            #self.u_disps[i, :] = self.structures[i].get_displacement(new_super_dyn.structure).reshape(3 * new_super_dyn.structure.N_atoms)
-            #self.u_disps[i, :] = (self.xats[i, :, :] - super_structure.coords).reshape( 3*Nat_sc )
         t1 = time.time()
         if timer:
-            timer.add_timer("<u| Y |u> and weights update (TODO: parallelizable)", t1-t2)
+            timer.add_timer("<u| Y |u> and weights update", t1-t2)
             self.current_dyn = timer.execute_timed_function(new_dynamical_matrix.Copy)
         #print( "Time elapsed to update weights the sscha energies, forces and displacements:", t1 - t3, "s")
         else:
@@ -2185,7 +2339,8 @@ DETAILS OF ERROR:
         """
 
 
-        delta_forces = np.real(self.forces_qspace[:, :, 0] - self.sscha_forces_qspace[:, :, 0])
+        gamma = self._q_modes.transform.gamma if getattr(self, "qspace", False) else 0
+        delta_forces = np.real(self.forces_qspace[:, :, gamma] - self.sscha_forces_qspace[:, :, gamma])
         nq = self.q_grid.shape[0]
         delta_forces /= np.sqrt(nq)
         sum_f = self.rho.dot(delta_forces)
@@ -2284,7 +2439,7 @@ DETAILS OF ERROR:
                 The free energy in the current dynamical matrix and at the ensemble temperature
         """
 
-        free_energy = self.current_dyn.GetHarmonicFreeEnergy(self.current_T, w_pols = (self.current_w, self.current_pols))
+        free_energy = self.get_harmonic_free_energy()
 
         # We got the F_0
         # Now we can compute the free energy difference
@@ -2489,6 +2644,10 @@ DETAILS OF ERROR:
                 The error of the gradient.
                 It does not count the symmetries
         """
+        if getattr(self, "qspace", False):
+            from sscha.QSpace import preconditioned_gradient
+            return preconditioned_gradient(self)
+
         if not __JULIA_EXT__:
             MSG = """
 Error while loading the julia module.
@@ -2799,17 +2958,16 @@ Error while loading the julia module.
                 grad, grad_err = SCHAModules.get_gradient_supercell(rho, u_disp, eforces, w, pols, trans,
                                                                 self.current_T, mass, ityp, log_err, n_configs,
                                                                 nat, 3*nat, len(mass), preconditioned)
-        else:
+        elif n_configs > 1 and np.all(np.isfinite(rho)) and rho.sum() > 0:
+            args = (rho, u_disp, eforces, w, pols, trans, self.current_T, mass[ityp - 1])
             if timer:
-                grad, grad_err = timer.execute_timed_function(SCHAModules.get_gradient_supercell_new,
-                                                              rho, u_disp, eforces, w, pols, trans,
-                                                                     self.current_T, mass, ityp, log_err, n_configs,
-                                                                     nat, 3*nat, len(mass),
-                                                                     override_name = "get_gradient_supercell_new")
+                grad, grad_err = timer.execute_timed_function(_realspace_gradient, *args)
             else:
-                grad, grad_err = SCHAModules.get_gradient_supercell_new(rho, u_disp, eforces, w, pols, trans,
-                                                                     self.current_T, mass, ityp, log_err, n_configs,
-                                                                     nat, 3*nat, len(mass))
+                grad, grad_err = _realspace_gradient(*args)
+        else:
+            grad, grad_err = SCHAModules.get_gradient_supercell_new(
+                rho, u_disp, eforces, w, pols, trans, self.current_T, mass, ityp,
+                log_err, n_configs, nat, 3 * nat, len(mass))
 
         return grad, grad_err, super_struct
 
@@ -3002,45 +3160,56 @@ Error while loading the julia module.
             raise ValueError("Error, the stress tensors are not present in the current ensemble.")
 
 
-        # Get frequencies and polarization vectors
-        super_structure = self.current_dyn.structure.generate_supercell(self.supercell)
-        #super_dyn = self.current_dyn.GenerateSupercellDyn(self.supercell)
-        wr, pols = self.current_dyn.DiagonalizeSupercell()
-
-        if not self.ignore_small_w:
-            trans = ~ super_structure.get_asr_modes(pols)
-            # trans = ~ CC.Methods.get_translations(pols, super_structure.get_masses_array())
+        if getattr(self, "qspace", False):
+            volume = self.supercell_structure.get_volume() * __A_TO_BOHR__**3
+            u = self.u_disps.reshape(self.forces.shape)
+            virial = np.einsum("sai,saj->sij", self.forces, u)
+            samples = self.stresses.swapaxes(1, 2) - virial / volume
+            stress = np.empty((3, 3))
+            err_stress = np.empty_like(stress)
+            for i, j in np.ndindex(3, 3):
+                stress[i, j], err_stress[i, j] = SCHAModules.stochastic.average_error_weight(
+                    samples[:, i, j], self.rho, "err_yesrho")
         else:
-            trans = np.abs(wr) > CC.Phonons.__EPSILON_W__
+            # Get frequencies and polarization vectors
+            super_structure = self.current_dyn.structure.generate_supercell(self.supercell)
+            #super_dyn = self.current_dyn.GenerateSupercellDyn(self.supercell)
+            wr, pols = self.current_dyn.DiagonalizeSupercell()
 
-        wr = np.real( wr[trans])
-        pols = np.real( pols[:, trans])
+            if not self.ignore_small_w:
+                trans = ~ super_structure.get_asr_modes(pols)
+                # trans = ~ CC.Methods.get_translations(pols, super_structure.get_masses_array())
+            else:
+                trans = np.abs(wr) > CC.Phonons.__EPSILON_W__
 
-        nat = super_structure.N_atoms
+            wr = np.real( wr[trans])
+            pols = np.real( pols[:, trans])
 
-        # Volume bohr^3
-        volume = super_structure.get_volume() * __A_TO_BOHR__**3
+            nat = super_structure.N_atoms
+
+            # Volume bohr^3
+            volume = super_structure.get_volume() * __A_TO_BOHR__**3
 
 
-        # Get the correctly shaped polarization vectors
-        er = np.zeros( (nat, len(wr), 3), dtype = np.float64, order = "F")
+            # Get the correctly shaped polarization vectors
+            er = np.zeros( (nat, len(wr), 3), dtype = np.float64, order = "F")
 
-        for i in range(len(wr)):
-            for j in range(nat):
-                er[j, i, 0] = pols[3*j, i]
-                er[j, i, 1] = pols[3*j+1, i]
-                er[j, i, 2] = pols[3*j+2, i]
+            for i in range(len(wr)):
+                for j in range(nat):
+                    er[j, i, 0] = pols[3*j, i]
+                    er[j, i, 1] = pols[3*j+1, i]
+                    er[j, i, 2] = pols[3*j+2, i]
 
-        # Prepare the displacement in fortran order
-        u_disps = np.zeros((self.N, nat, 3), dtype = np.float64, order = "F")
-        for i in range(self.N):
-            u_disps[i,:,:] = np.reshape(self.u_disps[i,:], (nat, 3))
+            # Prepare the displacement in fortran order
+            u_disps = np.zeros((self.N, nat, 3), dtype = np.float64, order = "F")
+            for i in range(self.N):
+                u_disps[i,:,:] = np.reshape(self.u_disps[i,:], (nat, 3))
 
-        abinit_stress = np.einsum("abc -> cba", self.stresses, order = "F")
+            abinit_stress = np.einsum("abc -> cba", self.stresses, order = "F")
 
-        stress, err_stress = SCHAModules.get_stress_tensor(volume, self.forces / __A_TO_BOHR__, u_disps * __A_TO_BOHR__,
-                                                           abinit_stress, wr, er, self.current_T, self.rho, "err_yesrho",
-                                                           self.N, nat, len(wr))
+            stress, err_stress = SCHAModules.get_stress_tensor(volume, self.forces / __A_TO_BOHR__, u_disps * __A_TO_BOHR__,
+                                                               abinit_stress, wr, er, self.current_T, self.rho, "err_yesrho",
+                                                               self.N, nat, len(wr))
 
         # Correct the stress adding the centroid contribution
         # if add_centroid_contrib:
@@ -3654,8 +3823,21 @@ Error while loading the julia module.
     #     return sigma
 
 
+    def get_free_energy_hessian_qspace(self, include_v4=False, q_indices=None,
+                                      use_symmetries=True, get_full_hessian=True,
+                                      batch_size=128):
+        """Return selected static Hessian blocks, in Ry/bohr², for a complete q grid.
+
+        q_indices are zero-based indices into current_dyn.q_tot. The result
+        follows their order. With no selection, return all q blocks.
+        """
+        from sscha.QSpace import free_energy_hessian
+
+        return free_energy_hessian(self, include_v4, q_indices, use_symmetries,
+                                   get_full_hessian, batch_size)
+
     def get_free_energy_hessian(self, include_v4 = False, get_full_hessian = True, verbose = False, \
-        use_symmetries = True, return_d3 = False, w_pols = None, timer=None):
+        use_symmetries = True, return_d3 = False, w_pols = None, timer=None, *, method=None):
         """
         GET THE FREE ENERGY ODD CORRECTION
         ==================================
@@ -3685,6 +3867,10 @@ Error while loading the julia module.
             w_pols : list of ndarray
                 If provided, it avoids the diagonalization of the dynamical matrix to speedup the time.
 
+            method : {"dense", "qspace"}, optional
+                By default use the ensemble's backend. The q-space path
+                returns force constants without forming dense vertices.
+
         Returns
         -------
             phi_sc : Phonons()
@@ -3693,12 +3879,22 @@ Error while loading the julia module.
                 Return the three-phonon-scattering tensor (in Ry atomic units).
                 Only if return_d3 is True.
         """
-        # For now the v4 is not implemented
-        #     if include_v4:
-        #         ERROR_MSG = """
-        # Error, the v4 computation has not yet been implemented.
-        # """
-        #         raise NotImplementedError(ERROR_MSG)
+        if method is None:
+            method = "qspace" if getattr(self, "qspace", False) else "dense"
+        if method == "qspace":
+            if return_d3 or verbose or w_pols is not None:
+                raise ValueError("Dense vertex output and supplied eigenvectors require method='dense'")
+            evaluate = self.get_free_energy_hessian_qspace
+            if timer:
+                blocks = timer.execute_timed_function(
+                    evaluate, include_v4, None, use_symmetries, get_full_hessian)
+            else:
+                blocks = evaluate(include_v4, None, use_symmetries, get_full_hessian)
+            result = self.current_dyn.Copy()
+            result.dynmats = list(blocks)
+            return result
+        if method != "dense":
+            raise ValueError("method must be 'dense' or 'qspace'")
 
         # Check if the ensemble has been initialized
         if len(self.forces) == 0:
@@ -4271,7 +4467,7 @@ Error while loading the julia module.
         structs = [self.structures[x] for x in np.arange(len(split_mask))[split_mask]]
 
         N = np.sum(split_mask.astype(int))
-        ens = Ensemble(self.dyn_0, self.T0, self.dyn_0.GetSupercell())
+        ens = Ensemble(self.dyn_0, self.T0, self.dyn_0.GetSupercell(), qspace=getattr(self, "qspace", False))
         ens.init_from_structures(structs)
 
 

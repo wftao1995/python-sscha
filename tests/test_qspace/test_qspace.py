@@ -1,0 +1,156 @@
+"""Compare translation-sector methods with the installed dense implementation."""
+
+import numpy as np
+import pytest
+
+from cellconstructor import Phonons, Structure
+from cellconstructor.Fourier import FourierModes, SupercellFourier
+from sscha.Ensemble import Ensemble
+from sscha.QSpace import symmetrize_blocks
+
+
+def crystal(nq):
+    structure = Structure.Structure(2)
+    structure.unit_cell = np.diag([3.1, 4.2, 5.3])
+    structure.coords[1] = structure.unit_cell.diagonal() / 2
+    structure.atoms = ["Na", "Cl"]
+    structure.build_masses()
+    dyn = Phonons.Phonons(structure, nq)
+    dyn.q_tot = list(Phonons.symmetries.GetQGrid(structure.unit_cell, (nq, 1, 1)))
+    dyn.q_stars = [[q] for q in dyn.q_tot]
+    for i, q in enumerate(dyn.q_tot):
+        k = 0.02 * (1 - np.cos(2 * np.pi * (q @ structure.unit_cell[0])))
+        dyn.dynmats[i] = np.kron(
+            [[1.0, -1.0], [-1.0, 1.0]], np.eye(3) * 0.09
+        ) + k * np.eye(6)
+    dyn.dynmats = list(
+        symmetrize_blocks(
+            dyn, np.asarray(dyn.dynmats), SupercellFourier.from_phonons(dyn)
+        )
+    )
+    return dyn
+
+
+@pytest.mark.parametrize("temperature", [0, 300])
+def test_sample_covariance(temperature):
+    dyn = crystal(3)
+    modes = FourierModes(dyn)
+    transform = modes.transform
+    size = transform.nq * transform.ndof
+    root = modes.sample_displacements(np.eye(size), temperature)
+    w, vectors = dyn.DiagonalizeSupercell()
+    structure = dyn.structure.generate_supercell(dyn.GetSupercell())
+    active = ~structure.get_asr_modes(vectors)
+    w = w[active]
+    variance = Phonons.BOHR_TO_ANGSTROM**2 / (2 * w)
+    if temperature:
+        variance /= np.tanh(w / (2 * 6.336857346553283e-6 * temperature))
+    vectors = vectors[:, active] / np.sqrt(
+        np.repeat(structure.get_masses_array(), 3)[:, None]
+    )
+    np.testing.assert_allclose(
+        root.T @ root, (vectors * variance) @ vectors.T, atol=1e-13
+    )
+
+
+@pytest.mark.parametrize("include_v4", [False, True])
+def test_curvature_matches_dense(include_v4):
+    np.random.seed(28)
+    dyn = crystal(3)
+    ens = Ensemble(dyn, 160)
+    ens.generate(50, evenodd=False)
+    energy, force = dyn.get_energy_forces(None, displacement=ens.u_disps)
+    ens.energies[:] = energy
+    rng = np.random.default_rng(55)
+    ens.forces[:] = force + rng.normal(size=force.shape) * 0.002
+    ens.sscha_forces[:] = force
+    ens.rho[:] = rng.uniform(0.7, 1.4, len(force))
+    qspace = ens.get_free_energy_hessian(
+        method="qspace", include_v4=include_v4, get_full_hessian=False
+    )
+    selected = ens.get_free_energy_hessian_qspace(
+        include_v4, [2, 0, 2], batch_size=9, get_full_hessian=False
+    )
+    dense = ens.get_free_energy_hessian(include_v4=include_v4, get_full_hessian=False)
+    np.testing.assert_allclose(qspace.dynmats, dense.dynmats, atol=1e-11, rtol=2e-6)
+    np.testing.assert_allclose(
+        selected, np.array(qspace.dynmats)[[2, 0, 2]], atol=1e-12
+    )
+
+
+def test_qspace_ensemble_iteration_matches_dense(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    from sscha.SchaMinimizer import SSCHA_Minimizer
+
+    np.random.seed(257)
+    dyn = crystal(3)
+    dense = Ensemble(dyn, 200)
+    dense.generate(32)
+    actual = Ensemble(dyn, 200, qspace=True)
+    actual.init_from_structures(dense.structures)
+    rng = np.random.default_rng(22)
+    random_force = rng.normal(size=dense.forces.shape) * 0.02
+    stress = rng.normal(size=dense.stresses.shape) * 0.01
+    stress += stress.transpose(0, 2, 1).copy()
+    for e in (dense, actual):
+        e.forces[:] = random_force
+        e.stresses[:] = stress
+        e.energies[:] = 0.5
+        e.force_computed[:] = True
+        e.stress_computed[:] = True
+        e.init()
+    trial = dyn.Copy()
+    trial.dynmats = [k * 1.01 for k in trial.dynmats]
+    trial.structure.coords[1, 2] += 0.007
+    dense.update_weights(trial, 210)
+    np.testing.assert_allclose(
+        actual.get_harmonic_free_energy(), dyn.GetHarmonicFreeEnergy(200), atol=1e-12
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("The q-space run allocated a dense eigenbasis")
+
+    original_gradient = dense.get_preconditioned_gradient()
+    dense_stress = dense.get_stress_tensor()
+    expected = dense.get_free_energy()
+    with monkeypatch.context() as m:
+        m.setattr(Phonons.Phonons, "DiagonalizeSupercell", fail)
+        actual.update_weights_fourier(trial, 210)
+        np.testing.assert_allclose(
+            actual.sscha_energies, dense.sscha_energies, atol=1e-12
+        )
+        np.testing.assert_allclose(actual.sscha_forces, dense.sscha_forces, atol=1e-12)
+        np.testing.assert_allclose(actual.rho, dense.rho, atol=1e-10)
+        np.testing.assert_allclose(actual.get_free_energy(), expected, atol=1e-12)
+        np.testing.assert_allclose(actual.get_stress_tensor(), dense_stress, atol=1e-12)
+        np.testing.assert_allclose(
+            actual.get_fourier_gradient()[0], original_gradient, atol=1e-10, rtol=1e-8
+        )
+        minim = SSCHA_Minimizer(actual)
+        minim.use_spglib = True
+        minim.minim_struct = False
+        minim.init(init_timer=False)
+        minim.max_ka = 1
+        minim.set_minimization_step(1e-4)
+        minim.run(verbose=0)
+        assert actual.current_pols is None and not minim.check_imaginary_frequencies()
+
+
+def test_batched_realspace_gradient_matches_fortran():
+    import SCHAModules
+    from sscha.Ensemble import _realspace_gradient
+
+    rng = np.random.default_rng(31)
+    freq = np.linspace(0.0008, 0.003, 6)
+    pols, _ = np.linalg.qr(rng.normal(size=(6, 6)))
+    trans = np.array([True, False, False, True, False, False])
+    mass = np.array([17.0, 35.0])
+    kinds = np.array([2, 1], dtype=np.intc)
+    r = rng.uniform(0.3, 1.7, 131)
+    u, f = rng.normal(size=(2, 131, 2, 3))
+    for T in (0, 340):
+        ref = SCHAModules.get_gradient_supercell_new(
+            r, u, f, freq, pols, trans, T, mass, kinds, "err_yesrho", 131, 2, 6, 2
+        )
+        result = _realspace_gradient(r, u, f, freq, pols, trans, T, mass[kinds - 1])
+        np.testing.assert_allclose(result, ref, atol=1e-12)
